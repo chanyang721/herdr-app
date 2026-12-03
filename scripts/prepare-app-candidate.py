@@ -72,15 +72,12 @@ def main():
             except subprocess.CalledProcessError:
                 raise SystemExit(f'HOLD: PR {number} requires a new conflict resolution') from None
     # Candidate sources cannot introduce workflows on a fork on which the preparer may push tags.
-    run('git', 'rm', '-rqf', '--ignore-unmatch', '--', '.github/workflows')
-    run('git', 'restore', '--source', control, '--staged', '--worktree', '--', '.github/workflows/native-app.yml')
+    run('git', 'restore', '--source', control, '--staged', '--worktree', '--', '.github/workflows')
     tree = run('git', 'write-tree')
     parents = list(dict.fromkeys([control, base, *(s for _, s in prs)]))
     commit = run('git', 'commit-tree', tree, *(x for p in parents for x in ('-p', p)),
                  '-m', 'build(app): integrate upstream and ready patches')
-    run('git', 'diff', '--exit-code', control, commit, '--', '.github/workflows/native-app.yml')
-    if run('git', 'ls-tree', '--name-only', commit + ':.github/workflows') != 'native-app.yml':
-        raise ValueError('unexpected workflow in candidate')
+    run('git', 'diff', '--exit-code', control, commit, '--', '.github/workflows')
     existing = run('git', 'ls-remote', '--refs', 'origin', 'refs/tags/' + tag)
     if existing:
         run('git', 'fetch', '--no-tags', 'origin', 'refs/tags/' + tag)
