@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Prepare candidate
         id: prepare
         env:
@@ -27,7 +28,8 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          python3 scripts/prepare-app-candidate.py
+          gh auth setup-git
+          python3 -I scripts/prepare-app-candidate.py
       - name: Enqueue native build
         if: steps.prepare.outputs.tag != ''
         env:
@@ -37,4 +39,5 @@ jobs:
           set -eu
           existing=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/native-app.yml/runs" -f branch="$TAG" -f event=workflow_dispatch -f per_page=100)
           if jq -e 'any(.workflow_runs[]; .status != "completed" or .conclusion == "success")' <<<"$existing"; then exit 0; fi
+          if jq -e '.total_count > 0' <<<"$existing"; then echo 'HOLD: existing native build failed'; exit 1; fi
           gh workflow run native-app.yml --ref "$TAG" --repo "$GITHUB_REPOSITORY"
