@@ -66,7 +66,7 @@ def main():
     # The tag only builds. Tag creation and workflow dispatch belong exclusively to master.
     run('git', 'restore', '--source', control, '--staged', '--worktree', '--',
         '.github/workflows', MASTER_ONLY[1])
-    run('git', 'rm', '--quiet', '--', *MASTER_ONLY)
+    run('git', 'rm', '--cached', '--force', '--quiet', '--', *MASTER_ONLY)
     tree = run('git', 'write-tree')
     parents = list(dict.fromkeys([control, base, *(s for _, s in prs)]))
     commit = run('git', 'commit-tree', tree, *(x for p in parents for x in ('-p', p)),
