@@ -14,7 +14,7 @@ REVIEWED_PRS = [(1467, '88509c91da5d9b2f9b7fb275b4b11081034d3deb'),
                 (1470, '131fb96c8c1abca6b5b455d9c7f59560381842c8')]
 REVIEWED_MERGE = '38a4e19f6a5221994d3aac0a4f4cf017b97fac36'
 REVIEWED_TREE = 'acd33dc59bb8fe9568ea50c9adb79462bfa6a17a'
-BUILD_CONTROL = ('.github/workflows', 'scripts/prepare-app-candidate.py')
+MASTER_ONLY = ('.github/workflows/sync-app.yml', 'scripts/prepare-app-candidate.py')
 
 
 def run(*cmd):
@@ -63,13 +63,18 @@ def main():
                 run('git', 'merge', '--no-edit', '--no-ff', sha)
             except subprocess.CalledProcessError:
                 raise SystemExit(f'HOLD: PR {number} requires a new conflict resolution') from None
-    # Keep the approved workflows together with the preparer they invoke.
-    run('git', 'restore', '--source', control, '--staged', '--worktree', '--', *BUILD_CONTROL)
+    # The tag only builds. Tag creation and workflow dispatch belong exclusively to master.
+    run('git', 'restore', '--source', control, '--staged', '--worktree', '--',
+        '.github/workflows', MASTER_ONLY[1])
+    run('git', 'rm', '--quiet', '--', *MASTER_ONLY)
     tree = run('git', 'write-tree')
     parents = list(dict.fromkeys([control, base, *(s for _, s in prs)]))
     commit = run('git', 'commit-tree', tree, *(x for p in parents for x in ('-p', p)),
                  '-m', 'build(app): integrate upstream and ready patches')
-    run('git', 'diff', '--exit-code', control, commit, '--', *BUILD_CONTROL)
+    changes = run('git', 'diff', '--no-renames', '--name-status', control, commit, '--',
+                  '.github/workflows', MASTER_ONLY[1]).splitlines()
+    if changes != ['D\t' + path for path in MASTER_ONLY]:
+        raise ValueError('candidate must omit master controls and preserve all other workflows')
     existing = run('git', 'ls-remote', '--refs', 'origin', 'refs/tags/' + tag)
     if existing:
         run('git', 'fetch', '--no-tags', 'origin', 'refs/tags/' + tag)
