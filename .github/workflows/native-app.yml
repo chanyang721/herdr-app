@@ -8,13 +8,12 @@ concurrency:
   cancel-in-progress: true
 jobs:
   native:
-    if: github.repository == 'chanyang721/herdr-app' && startsWith(github.ref, 'refs/tags/app-sync-')
+    if: github.repository == 'chanyang721/herdr-app' && github.ref == 'refs/heads/ci/candidate-xcode27'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {target: macos-aarch64, runner: macos-15}
-          - {target: windows-x86_64, runner: windows-2022}
+          - {target: macos-aarch64, runner: xcode-27}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -27,8 +26,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: 7da76c3e8409af0a5465ca98a9ebdbd0535f34b8
           submodules: true
           persist-credentials: false
+      - name: Verify candidate checkout
+        run: |
+          test "$(git rev-parse HEAD)" = 7da76c3e8409af0a5465ca98a9ebdbd0535f34b8
+          test "$(uname -m)" = arm64
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: '1.95.0'
