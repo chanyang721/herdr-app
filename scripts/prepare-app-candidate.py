@@ -13,7 +13,6 @@ REVIEWED_BASE = 'a020822f51e4c0d9834df0f1e37bf89bda53d435'
 REVIEWED_PRS = [(1467, '88509c91da5d9b2f9b7fb275b4b11081034d3deb'),
                 (1470, '131fb96c8c1abca6b5b455d9c7f59560381842c8')]
 REVIEWED_MERGE = '38a4e19f6a5221994d3aac0a4f4cf017b97fac36'
-FIRST_BUILD = '835f17bf36b4076887f3b64ccb576d9e65c7e78f'
 REVIEWED_TREE = 'acd33dc59bb8fe9568ea50c9adb79462bfa6a17a'
 
 
@@ -41,14 +40,6 @@ def main():
         raise ValueError('unrecognized distribution version')
     if not all(re.fullmatch('[a-f0-9]{40}', sha) for sha in [control, base, *(s for _, s in prs)]):
         raise ValueError('malformed commit')
-    if (base, prs, version) == (REVIEWED_BASE, REVIEWED_PRS, '0.1.18'):
-        # The two native jobs for the reviewed seed were dispatched before enabling the schedule.
-        runs = api(f'repos/{FORK}/actions/workflows/release.yml/runs?head_sha={FIRST_BUILD}&event=workflow_dispatch')
-        for item in runs['workflow_runs']:
-            if item['head_sha'] == FIRST_BUILD and item['head_branch'] == 'build/upstream-prs':
-                if item['status'] != 'completed' or item['conclusion'] == 'success':
-                    return
-                raise SystemExit('HOLD: the reviewed seed build failed')
     inputs = json.dumps([control, base, version, prs], separators=(',', ':'))
     tag = 'app-sync-' + hashlib.sha256(inputs.encode()).hexdigest()
     run('git', 'fetch', '--no-tags', upstream, base)

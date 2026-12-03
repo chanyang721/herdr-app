@@ -41,12 +41,14 @@ jobs:
             name=$(basename "$t" .rs)
             [[ "$name" == shot_pixels ]] || only+=(--test "$name")
           done
-          cargo test --locked --release -p herdr-app "${only[@]}"
+          cargo test --locked --config 'profile.dev.package."*".opt-level=0' --config 'profile.dev.package.herdr-shell.opt-level=0' -p herdr-app "${only[@]}"
       - name: Test native renderer
         if: runner.os == 'macOS'
         env:
           HERDR_SHOT_NATIVE_TEST: '1'
-        run: cargo test --locked --release -p herdr-app --test shot_pixels
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' --config 'profile.dev.package.herdr-shell.opt-level=0' -p herdr-app --test shot_pixels
+      - name: Free test build space
+        run: cargo clean --profile dev
       - name: Package
         env:
           HERDR_EXTERNAL_UPDATER: '1'
