@@ -54,7 +54,13 @@ for notice in LICENSE THIRD-PARTY-NOTICES; do
   [[ -s $notice ]] || { echo "package: $notice is missing or empty" >&2; exit 1; }
 done
 # Only release builds update themselves (src/update.rs).
-HERDR_APP_RELEASE=1 cargo build --release --locked ${triple:+--target "$triple"}
+# Distributors that manage updates externally keep the source-build update policy.
+if [[ ${HERDR_EXTERNAL_UPDATER:-0} == 1 ]]; then
+  unset HERDR_APP_RELEASE
+else
+  export HERDR_APP_RELEASE=1
+fi
+cargo build --release --locked ${triple:+--target "$triple"}
 
 if [[ $os == linux ]]; then export TMPDIR=${TMPDIR:-/var/tmp}; fi
 work=$(mktemp -d)

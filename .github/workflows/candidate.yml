@@ -1,0 +1,70 @@
+name: Candidate builds
+on:
+  push:
+    branches: ['build/upstream-prs']
+permissions:
+  contents: read
+concurrency:
+  group: candidate-builds-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    if: github.event.repository.fork && github.event.repository.visibility == 'public'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: macos-aarch64, runner: macos-15}
+          - {target: windows-x86_64, runner: windows-2022}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: '1.95.0'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.16.0'
+      - name: Locate libclang
+        if: runner.os == 'Windows'
+        run: echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+      - name: Test native build
+        run: |
+          only=(--bins)
+          for t in tests/*.rs; do
+            name=$(basename "$t" .rs)
+            [[ "$name" == shot_pixels ]] || only+=(--test "$name")
+          done
+          cargo test --locked --release -p herdr-app "${only[@]}"
+      - name: Test native renderer
+        if: runner.os == 'macOS'
+        env:
+          HERDR_SHOT_NATIVE_TEST: '1'
+        run: cargo test --locked --release -p herdr-app --test shot_pixels
+      - name: Package
+        env:
+          HERDR_EXTERNAL_UPDATER: '1'
+        run: bash scripts/package
+      - name: Verify packaged binary
+        run: |
+          stage=$(mktemp -d)
+          tar -xzf "dist/herdr-app-${{ matrix.target }}.tar.gz" -C "$stage"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            codesign --verify --strict --deep "$stage/Herdr.app"
+            "$stage/Herdr.app/Contents/MacOS/Herdr" --version
+          else
+            "$stage/herdr-app/herdr-app.exe" --version
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: herdr-app-${{ matrix.target }}
+          path: dist/herdr-app-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
