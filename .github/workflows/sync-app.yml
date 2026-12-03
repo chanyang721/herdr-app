@@ -1,43 +1,38 @@
-name: Sync native app candidate
-on:
-  schedule:
-    - cron: '23 * * * *'
-  workflow_dispatch:
+name: Verify candidate tag permissions
+on: workflow_dispatch
 permissions:
   contents: read
-concurrency:
-  group: sync-native-app
-  cancel-in-progress: false
 jobs:
-  prepare:
-    if: github.repository == 'chanyang721/herdr-app' && github.ref == 'refs/heads/master'
+  probe:
+    if: github.repository == 'chanyang721/herdr-app' && github.ref == 'refs/heads/ci/probe-tag-controls'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
       contents: write
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Prepare candidate
-        id: prepare
+      - name: Verify tag transaction
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -eu
+          control=60875a2161bd9f16d3a9f876a6fc85c51516ddd6
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           gh auth setup-git
-          python3 -I scripts/prepare-app-candidate.py
-      - name: Enqueue native build
-        if: steps.prepare.outputs.tag != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.prepare.outputs.tag }}
-        run: |
-          set -eu
-          existing=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/native-app.yml/runs" -f branch="$TAG" -f event=workflow_dispatch -f per_page=100)
-          if jq -e 'any(.workflow_runs[]; .status != "completed" or .conclusion == "success")' <<<"$existing"; then exit 0; fi
-          if jq -e '.total_count > 0' <<<"$existing"; then echo 'HOLD: existing native build failed'; exit 1; fi
-          gh workflow run native-app.yml --ref "$TAG" --repo "$GITHUB_REPOSITORY"
+          git fetch --quiet --no-tags origin 8e469f79cf5d347ea98cbeed78ec6c23759f250c
+          git read-tree 8e469f79cf5d347ea98cbeed78ec6c23759f250c
+          git restore --source "$control" --staged -- .github/workflows scripts/prepare-app-candidate.py
+          git rm --cached --force --quiet -- .github/workflows/sync-app.yml scripts/prepare-app-candidate.py
+          tree=$(git write-tree)
+          candidate=$(git commit-tree "$tree" -p "$control" -p a020822f51e4c0d9834df0f1e37bf89bda53d435 -p 88509c91da5d9b2f9b7fb275b4b11081034d3deb -p 131fb96c8c1abca6b5b455d9c7f59560381842c8 -m 'test(ci): verify native tag permissions')
+          ref="refs/tags/app-permission-check-$GITHUB_RUN_ID"
+          test -z "$(git ls-remote --refs origin "$ref")"
+          git push origin "$candidate:$ref"
+          test "$(git ls-remote --refs origin "$ref" | cut -f1)" = "$candidate"
+          git ls-tree -r --name-only "$candidate" -- .github/workflows
+          if git grep -n 'scripts/prepare-app-candidate.py\|contents: write\|actions: write' "$candidate" -- .github/workflows; then exit 1; fi
+          git push --force-with-lease="$ref:$candidate" origin ":$ref"
