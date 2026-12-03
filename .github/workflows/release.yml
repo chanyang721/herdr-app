@@ -59,7 +59,11 @@ env:
   IS_TAG: ${{ github.ref_type == 'tag' }}
 
 jobs:
+  native-candidate:
+    if: github.repository == 'chanyang721/herdr-app' && github.ref == 'refs/heads/build/upstream-prs'
+    uses: ./.github/workflows/candidate.yml
   build:
+    if: github.repository != 'chanyang721/herdr-app' || github.ref != 'refs/heads/build/upstream-prs'
     strategy:
       fail-fast: true
       matrix:

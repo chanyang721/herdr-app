@@ -1,7 +1,6 @@
 name: Candidate builds
 on:
-  push:
-    branches: ['build/upstream-prs']
+  workflow_call:
 permissions:
   contents: read
 concurrency:
@@ -9,7 +8,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   native:
-    if: github.event.repository.fork && github.event.repository.visibility == 'public'
+    if: github.repository == 'chanyang721/herdr-app' && github.ref == 'refs/heads/build/upstream-prs'
     strategy:
       fail-fast: false
       matrix:
