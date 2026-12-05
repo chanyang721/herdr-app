@@ -30,7 +30,13 @@ use x11rb::{
 };
 
 use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
@@ -305,6 +311,11 @@ impl X11WindowState {
             renderer.update_transparency(is_transparent);
         }
     }
+
+    fn is_maximized(&self) -> bool {
+        // A maximized window that gets minimized will still retain its maximized state.
+        !self.hidden && self.maximized_vertical && self.maximized_horizontal
+    }
 }
 
 #[derive(Clone)]
@@ -313,6 +324,9 @@ pub(crate) struct X11WindowStatePtr {
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
+    // HERDR: per-window demand flag and client ping so idle X11 windows park their refresh timer.
+    pub(crate) frame_requested: Rc<Cell<bool>>,
+    frame_ping: calloop::ping::Ping,
 }
 
 impl rwh::HasWindowHandle for RawWindow {
@@ -935,6 +949,7 @@ impl X11Window {
         parent_window: Option<X11WindowStatePtr>,
         supports_xinput_gestures: bool,
         is_bgr: bool,
+        frame_ping: calloop::ping::Ping,
     ) -> anyhow::Result<Self> {
         let ptr = X11WindowStatePtr {
             state: Rc::new(RefCell::new(X11WindowState::new(
@@ -958,6 +973,8 @@ impl X11Window {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             xcb: xcb.clone(),
             x_window,
+            frame_requested: Rc::new(Cell::new(true)),
+            frame_ping,
         };
 
         let state = ptr.state.borrow_mut();
@@ -1049,6 +1066,11 @@ impl X11Window {
 }
 
 impl X11WindowStatePtr {
+    pub(crate) fn request_frame(&self) {
+        self.frame_requested.set(true);
+        self.frame_ping.ping();
+    }
+
     pub fn should_close(&self) -> bool {
         let mut cb = self.callbacks.borrow_mut();
         if let Some(mut should_close) = cb.should_close.take() {
@@ -1063,7 +1085,11 @@ impl X11WindowStatePtr {
     pub fn property_notify(&self, event: xproto::PropertyNotifyEvent) -> anyhow::Result<()> {
         let state = self.state.borrow_mut();
         if event.atom == state.atoms._NET_WM_STATE {
+            let was_fullscreen = state.fullscreen;
             self.set_wm_properties(state)?;
+            if self.state.borrow().fullscreen != was_fullscreen {
+                self.notify_resize();
+            }
         } else if event.atom == state.atoms._GTK_EDGE_CONSTRAINTS {
             self.set_edge_constraints(state)?;
         }
@@ -1121,6 +1147,7 @@ impl X11WindowStatePtr {
             .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
 
         let was_active = state.active;
+        let was_maximized = state.maximized_vertical && state.maximized_horizontal;
         state.active = false;
         state.fullscreen = false;
         state.maximized_vertical = false;
@@ -1147,6 +1174,19 @@ impl X11WindowStatePtr {
             set_wm_hints_urgency(&self.xcb, self.x_window, false);
         }
 
+        // Maximized changes without a geometry change get no ConfigureNotify, so report them as a move.
+        // This ignores `hidden`, since minimizing shouldn't notify bounds observers.
+        let maximized_changed =
+            (state.maximized_vertical && state.maximized_horizontal) != was_maximized;
+        drop(state);
+        if maximized_changed {
+            let callback = self.callbacks.borrow_mut().moved.take();
+            if let Some(mut fun) = callback {
+                fun();
+                self.callbacks.borrow_mut().moved = Some(fun);
+            }
+        }
+
         Ok(())
     }
 
@@ -1163,7 +1203,6 @@ impl X11WindowStatePtr {
     pub fn close(&self) {
         let state = self.state.borrow();
         let client = state.client.clone();
-        #[allow(clippy::mutable_key_type)]
         let children = state.children.clone();
         drop(state);
 
@@ -1332,6 +1371,18 @@ impl X11WindowStatePtr {
         Ok(())
     }
 
+    fn notify_resize(&self) {
+        let (content_size, scale_factor) = {
+            let state = self.state.borrow();
+            (state.content_size(), state.scale_factor)
+        };
+        let callback = self.callbacks.borrow_mut().resize.take();
+        if let Some(mut fun) = callback {
+            fun(content_size, scale_factor);
+            self.callbacks.borrow_mut().resize = Some(fun);
+        }
+    }
+
     pub fn set_active(&self, focus: bool) {
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
@@ -1390,10 +1441,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn is_maximized(&self) -> bool {
-        let state = self.0.state.borrow();
-
-        // A maximized window that gets minimized will still retain its maximized state.
-        !state.hidden && state.maximized_vertical && state.maximized_horizontal
+        self.0.state.borrow().is_maximized()
     }
 
     fn window_bounds(&self) -> WindowBounds {
@@ -1725,6 +1773,10 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().moved = Some(callback);
     }
 
+    // A GPUI display on X11 is an X screen, which spans every monitor, and a
+    // window never changes screen.
+    fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
+
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
         self.0.callbacks.borrow_mut().should_close = Some(callback);
     }
@@ -1747,8 +1799,11 @@ impl PlatformWindow for X11Window {
     // HERDR: capture uses the window's atlas, without acquiring a display surface.
     #[cfg(feature = "render-to-image")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
-        self.0.state.borrow_mut()
-            .renderer.as_mut()
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .as_mut()
             .ok_or_else(|| anyhow::anyhow!("window renderer is unavailable"))?
             .render_to_image(scene)
     }
@@ -1777,6 +1832,7 @@ impl PlatformWindow for X11Window {
             }
 
             inner.force_render_after_recovery = true;
+            self.0.request_frame();
             return;
         }
 
@@ -1784,7 +1840,22 @@ impl PlatformWindow for X11Window {
 
         if renderer.needs_redraw() {
             inner.force_render_after_recovery = true;
+            self.0.request_frame();
         }
+    }
+
+    // HERDR: wake a parked X11 window refresh timer when GPUI has frame demand.
+    fn schedule_frame(&self) {
+        self.0.request_frame();
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frame_requested = self.0.frame_requested.clone();
+        let frame_ping = self.0.frame_ping.clone();
+        Some(Rc::new(move || {
+            frame_requested.set(true);
+            frame_ping.ping();
+        }))
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

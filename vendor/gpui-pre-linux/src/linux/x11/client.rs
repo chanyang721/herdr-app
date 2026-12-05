@@ -3,6 +3,7 @@ use ashpd::WindowIdentifier;
 use calloop::{
     LoopHandle, RegistrationToken,
     generic::{FdWrapper, Generic},
+    ping::{Ping, make_ping},
 };
 use collections::HashMap;
 use core::str;
@@ -37,8 +38,9 @@ use x11rb::{
     xcb_ffi::XCBConnection,
 };
 use xim::{AttributeName, Client, InputStyle, x11rb::X11rbClient};
-use xkbc::x11::ffi::{XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION};
 use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
+
+use super::xkb::XkbX11;
 
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
@@ -115,6 +117,11 @@ enum RefreshState {
     Hidden {
         refresh_rate: Duration,
     },
+    // HERDR: visible window parked while idle; armed again on schedule_frame / frame_waker.
+    Idle {
+        refresh_rate: Duration,
+        last_frame: Option<Instant>,
+    },
     PeriodicRefresh {
         refresh_rate: Duration,
         event_loop_token: RegistrationToken,
@@ -186,6 +193,8 @@ pub struct X11ClientState {
     /// Long-lived sources this client registered on the loop, removed when its
     /// [`X11Connection`] drops.
     registrations: Vec<RegistrationToken>,
+    /// HERDR: wakes parked X11 windows when GPUI schedules a frame.
+    frame_ping: Ping,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
 
@@ -200,6 +209,8 @@ pub struct X11ClientState {
 
     pub(crate) scale_factor: f32,
 
+    // HERDR: dynamically loaded libxkbcommon-x11 symbols.
+    xkb_x11: XkbX11,
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
@@ -428,8 +439,7 @@ impl X11Connection {
 
         let xkb = get_reply(
             || "Failed to initialize XKB extension",
-            xcb_connection
-                .xkb_use_extension(XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION),
+            xcb_connection.xkb_use_extension(1, 0),
         )?;
         anyhow::ensure!(xkb.supported, "X server does not support XKB");
 
@@ -457,16 +467,9 @@ impl X11Connection {
         )?;
 
         let xkb_context = new_xkb_context()?;
-        let xkb_device_id = xkbc::x11::get_core_keyboard_device_id(&xcb_connection);
-        let xkb_state = {
-            let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                &xkb_context,
-                &xcb_connection,
-                xkb_device_id,
-                xkbc::KEYMAP_COMPILE_NO_FLAGS,
-            );
-            xkbc::x11::state_new_from_device(&xkb_keymap, &xcb_connection, xkb_device_id)
-        };
+        let xkb_x11 = XkbX11::load()?;
+        let xkb_device_id = xkb_x11.device_id(&xcb_connection)?;
+        let xkb_state = xkb_x11.state(&xkb_context, &xcb_connection, xkb_device_id)?;
         let compose_state = get_xkb_compose_state(&xkb_context);
         let layout_idx = xkb_state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
         let layout_name = xkb_state
@@ -498,10 +501,13 @@ impl X11Connection {
         };
 
         let background_executor = common.borrow().background_executor.clone();
+        let (frame_ping, frame_ping_source) =
+            make_ping().context("Failed to initialize X11 frame ping")?;
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
                 this: X11ClientStatePtr(this.clone()),
                 registrations: Vec::new(),
+                frame_ping,
                 graphical_environment: GraphicalEnvironment {
                     activation_token: None,
                     ..environment.clone()
@@ -521,6 +527,7 @@ impl X11Connection {
                 compositor_gpu,
                 scale_factor,
 
+                xkb_x11,
                 xkb_context,
                 xcb_connection,
                 xkb_device_id,
@@ -557,7 +564,7 @@ impl X11Connection {
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
-        connection.register_sources(&handle, background_executor)?;
+        connection.register_sources(&handle, background_executor, frame_ping_source)?;
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -572,6 +579,7 @@ impl X11Client {
         &self,
         handle: &LoopHandle<'static, ()>,
         background_executor: gpui::BackgroundExecutor,
+        frame_ping_source: calloop::ping::PingSource,
     ) -> anyhow::Result<()> {
         let this = self.0.borrow().this.clone();
         let xcb_connection = self.0.borrow().xcb_connection.clone();
@@ -629,6 +637,19 @@ impl X11Client {
                 }
             })
             .map_err(|err| anyhow!("Failed to initialize XDP event source: {err:?}"))?;
+        self.0.borrow_mut().registrations.push(token);
+
+        // HERDR: wake parked visible windows when GPUI signals frame demand.
+        let token = handle
+            .insert_source(frame_ping_source, {
+                let this = this.clone();
+                move |(), (), ()| {
+                    if let Some(client) = this.get_client() {
+                        client.0.borrow_mut().wake_idle_windows();
+                    }
+                }
+            })
+            .map_err(|err| anyhow!("Failed to initialize X11 frame ping source: {err:?}"))?;
         self.0.borrow_mut().registrations.push(token);
 
         // Runnables' requests can read events into xcb's queue, where they don't wake the loop.
@@ -816,7 +837,10 @@ impl X11Client {
 
     pub fn enable_ime(&self) {
         let mut state = self.0.borrow_mut();
-        if !state.has_xim() {
+        // HERDR: reuse existing XIM IC once connected instead of leaking new ICs per FocusIn.
+        if !state.has_xim()
+            || !state.xim_handler.as_ref().is_some_and(|handler| handler.connected)
+        {
             return;
         }
 
@@ -852,8 +876,9 @@ impl X11Client {
                     });
             }
         }
-        ximc.create_ic(xim_handler.im_id, ic_attributes.build())
-            .ok();
+        ximc.set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes.build())
+            .log_err();
+        ximc.set_focus(xim_handler.im_id, xim_handler.ic_id).log_err();
         let mut state = self.0.borrow_mut();
         state.restore_xim(ximc, xim_handler);
     }
@@ -1064,6 +1089,7 @@ impl X11Client {
                 state.keyboard_focused_window = Some(event.event);
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
+                    handler.focused = true;
                 }
                 drop(state);
                 self.enable_ime();
@@ -1075,6 +1101,16 @@ impl X11Client {
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                 state.keyboard_focused_window = None;
+                // HERDR: unset XIM focus on FocusOut while keeping the IC alive.
+                if state.has_xim()
+                    && let Some((mut ximc, mut handler)) = state.take_xim()
+                {
+                    handler.focused = false;
+                    if handler.connected {
+                        ximc.unset_focus(handler.im_id, handler.ic_id).log_err();
+                    }
+                    state.restore_xim(ximc, handler);
+                }
                 if let Some(compose_state) = state.compose_state.as_mut() {
                     compose_state.reset();
                 }
@@ -1086,20 +1122,17 @@ impl X11Client {
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
-                let xkb_state = {
-                    let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                        &state.xkb_context,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                        xkbc::KEYMAP_COMPILE_NO_FLAGS,
-                    );
-                    xkbc::x11::state_new_from_device(
-                        &xkb_keymap,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                    )
-                };
-                state.xkb = xkb_state;
+                match state.xkb_x11.state(
+                    &state.xkb_context,
+                    &state.xcb_connection,
+                    state.xkb_device_id,
+                ) {
+                    Ok(xkb_state) => state.xkb = xkb_state,
+                    Err(error) => {
+                        log::error!("Failed to update X11 keyboard: {error:#}");
+                        return None;
+                    }
+                }
                 drop(state);
                 self.handle_keyboard_layout_change();
             }
@@ -1210,7 +1243,7 @@ impl X11Client {
                 };
                 drop(state);
                 if let Some(text) = composed_text {
-                    // Commit through IME so the marked accent is replaced and cleared.
+                    // HERDR: Commit through IME so the marked accent is replaced and cleared.
                     window.handle_ime_commit(text);
                 } else {
                     window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
@@ -1309,9 +1342,11 @@ impl X11Client {
                                 ScrollDirection::Left => Point::new(SCROLL_LINES, 0.0),
                                 ScrollDirection::Right => Point::new(-SCROLL_LINES, 0.0),
                             };
-                            window.handle_input(PlatformInput::ScrollWheel(
-                                make_scroll_wheel_event(position, scroll_delta, modifiers),
-                            ));
+                            window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
+                                position,
+                                scroll_delta,
+                                modifiers,
+                            )));
                         }
                     }
                     None => {
@@ -1397,7 +1432,7 @@ impl X11Client {
                     let scroll_delta = get_scroll_delta_and_update_state(pointer, &event);
                     drop(state);
                     if let Some(scroll_delta) = scroll_delta {
-                        window.handle_input(PlatformInput::ScrollWheel(make_scroll_wheel_event(
+                        window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
                             position,
                             scroll_delta,
                             modifiers,
@@ -1723,6 +1758,7 @@ impl X11Client {
             .resource_database
             .get_string("Xft.rgba", "Xft.Rgba")
             .is_some_and(|v| v.eq_ignore_ascii_case("bgr"));
+        let frame_ping = state.frame_ping.clone();
         let window = X11Window::new(
             handle,
             X11ClientStatePtr(Rc::downgrade(&self.0)),
@@ -1740,6 +1776,7 @@ impl X11Client {
             parent_window,
             supports_xinput_gestures,
             is_bgr,
+            frame_ping,
         )?;
         check_reply(
             || "Failed to set XdndAware property",
@@ -1989,6 +2026,30 @@ impl X11ClientState {
             | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
                 window_ref.refresh_state = refresh_state;
             }
+            (true, Some(RefreshState::Idle { refresh_rate, last_frame })) => {
+                if window_ref.window.frame_requested.get() {
+                    let event_loop_token =
+                        self.start_refresh_loop(x_window, refresh_rate, last_frame);
+                    let Some(window_ref) = self.windows.get_mut(&x_window) else {
+                        return;
+                    };
+                    window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
+                        refresh_rate,
+                        event_loop_token,
+                    });
+                } else {
+                    window_ref.refresh_state = Some(RefreshState::Idle {
+                        refresh_rate,
+                        last_frame,
+                    });
+                }
+            }
+            (
+                false,
+                Some(RefreshState::Idle { refresh_rate, .. }),
+            ) => {
+                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
+            }
             (
                 false,
                 Some(RefreshState::PeriodicRefresh {
@@ -2000,7 +2061,8 @@ impl X11ClientState {
                 window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
             }
             (true, Some(RefreshState::Hidden { refresh_rate })) => {
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
+                window_ref.window.frame_requested.set(true);
+                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, None);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
                 };
@@ -2046,10 +2108,40 @@ impl X11ClientState {
                     }
                 };
 
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
+                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, None);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
                 };
+                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
+                    refresh_rate,
+                    event_loop_token,
+                });
+            }
+        }
+    }
+
+    // HERDR: arm refresh timers only for visible X11 windows with pending frame demand.
+    fn wake_idle_windows(&mut self) {
+        let to_wake: Vec<(xproto::Window, Duration, Option<Instant>)> = self
+            .windows
+            .iter()
+            .filter_map(|(&x_window, window_ref)| {
+                if !window_ref.visibility().is_visible() || !window_ref.window.frame_requested.get()
+                {
+                    return None;
+                }
+                match window_ref.refresh_state {
+                    Some(RefreshState::Idle {
+                        refresh_rate,
+                        last_frame,
+                    }) => Some((x_window, refresh_rate, last_frame)),
+                    _ => None,
+                }
+            })
+            .collect();
+        for (x_window, refresh_rate, last_frame) in to_wake {
+            let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, last_frame);
+            if let Some(window_ref) = self.windows.get_mut(&x_window) {
                 window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
                     refresh_rate,
                     event_loop_token,
@@ -2063,30 +2155,66 @@ impl X11ClientState {
         &self,
         x_window: xproto::Window,
         refresh_rate: Duration,
+        last_frame: Option<Instant>,
     ) -> RegistrationToken {
+        let initial_timer = match last_frame {
+            Some(last) => {
+                let wait = (last + refresh_rate).saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    calloop::timer::Timer::immediate()
+                } else {
+                    calloop::timer::Timer::from_duration(wait)
+                }
+            }
+            None => calloop::timer::Timer::immediate(),
+        };
         self.loop_handle
-            .insert_source(calloop::timer::Timer::immediate(), {
+            .insert_source(initial_timer, {
                 let this = self.this.clone();
                 move |mut instant, (), _| {
                     let Some(client) = this.get_client() else {
                         return calloop::timer::TimeoutAction::Drop;
                     };
-                    let xcb_connection = {
-                        let mut state = client.0.borrow_mut();
+                    let (xcb_connection, window_ptr) = {
+                        let state = client.0.borrow();
                         let xcb_connection = state.xcb_connection.clone();
-                        if let Some(window) = state.windows.get_mut(&x_window) {
-                            let window = window.window.clone();
-                            drop(state);
-                            window.refresh(RequestFrameOptions {
-                                require_presentation: false,
-                                force_render: false,
-                                signal_at: PlatformFrameSignal::capture(|| instant),
-                                signal_source: FrameRequestSource::LocalSchedule,
+                        let window_ptr = state
+                            .windows
+                            .get(&x_window)
+                            .map(|window| window.window.clone());
+                        (xcb_connection, window_ptr)
+                    };
+                    if let Some(window) = &window_ptr {
+                        // HERDR: clear demand before delivering the tick; GPUI re-arms via
+                        // schedule_frame / frame_waker whenever follow-up work remains.
+                        window.frame_requested.set(false);
+                        window.refresh(RequestFrameOptions {
+                            require_presentation: false,
+                            force_render: false,
+                            signal_at: PlatformFrameSignal::capture(|| instant),
+                            signal_source: FrameRequestSource::LocalSchedule,
+                        });
+                    }
+                    client.process_x11_events(&xcb_connection).log_err();
+
+                    let still_needed = window_ptr
+                        .as_ref()
+                        .is_some_and(|window| window.frame_requested.get());
+                    if !still_needed {
+                        let mut state = client.0.borrow_mut();
+                        if let Some(window_ref) = state.windows.get_mut(&x_window)
+                            && matches!(
+                                window_ref.refresh_state,
+                                Some(RefreshState::PeriodicRefresh { .. })
+                            )
+                        {
+                            window_ref.refresh_state = Some(RefreshState::Idle {
+                                refresh_rate,
+                                last_frame: Some(Instant::now()),
                             });
                         }
-                        xcb_connection
-                    };
-                    client.process_x11_events(&xcb_connection).log_err();
+                        return calloop::timer::TimeoutAction::Drop;
+                    }
 
                     // Take into account that some frames have been skipped
                     let now = Instant::now();
@@ -2586,7 +2714,7 @@ fn make_scroll_wheel_event(
     position: Point<Pixels>,
     scroll_delta: Point<f32>,
     modifiers: Modifiers,
-) -> gpui::ScrollWheelEvent {
+) -> gpui::ScrollEvent {
     // When shift is held down, vertical scrolling turns into horizontal scrolling.
     let delta = if modifiers.shift {
         Point {
@@ -2596,11 +2724,12 @@ fn make_scroll_wheel_event(
     } else {
         scroll_delta
     };
-    gpui::ScrollWheelEvent {
+    gpui::ScrollEvent {
         position,
         delta: ScrollDelta::Lines(delta),
         modifiers,
         touch_phase: TouchPhase::default(),
+        source: gpui::ScrollSource::Pointer,
     }
 }
 
