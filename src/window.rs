@@ -21,7 +21,6 @@ use crate::terminal::{TerminalEvent, TerminalView, scroll_target};
 use crate::window_state::{COVER_DELAY, WindowHealth, is_interrupt_or_timeout};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_base::FocusTrapElement as _;
 use herdr_shell::action::ShellAction;
 use herdr_shell::{ShellRoot, ShellRuntime, Watcher};
 use serde_json::{Value, json};
@@ -4989,6 +4988,9 @@ impl AppWindow {
         } else if self.copies.values().all(|c| c.error.is_none()) {
             self.health.mark_healthy();
             self._cover_timer = None;
+            if self.cover_focus.contains_focused(window, cx) {
+                self.restore_focus(window, cx);
+            }
         }
     }
 
@@ -5076,6 +5078,9 @@ impl AppWindow {
             self.schedule_cover_wakeup(cx);
         } else {
             self._cover_timer = None;
+            if self.cover_focus.contains_focused(window, cx) {
+                self.restore_focus(window, cx);
+            }
         }
         true
     }
@@ -6605,8 +6610,7 @@ impl Render for AppWindow {
                                 }))
                                 .child("Reload"),
                         ),
-                )
-                .focus_trap("recovery-cover-trap", &self.cover_focus);
+                );
             div()
                 .id("recovery-cover-backdrop")
                 .absolute()

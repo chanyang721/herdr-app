@@ -2,7 +2,8 @@
 //! - Tracks healthy / recovering / degraded / dismissed phases in one place.
 //! - Caps automatic VM recovery to 1 attempt per 60s window across OOM and interrupt/timeout storms.
 //! - Shows a full-window modal recovery cover (`Reload` / `Show anyway`) after 8 seconds of
-//!   unrecovered degradation, marking the background window inert while active.
+//!   unrecovered degradation, guarding background actions via `is_inert()` and backdrop occlusion
+//!   while restoring focus cleanly upon recovery.
 
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
