@@ -10725,6 +10725,7 @@ export default class Probe extends View { render() { return div().child("probe")
             "id": "root", "type": "block", "content": { "tab": "active" }
         }));
         cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
             // Seed tabs in sp1:
             // tb_keep (active target), tb_idle (live idle), tb_unknown (not in live map),
             // tb_lost (finished with holder_lost -> must stay protected),
@@ -10745,23 +10746,23 @@ export default class Probe extends View { render() { return div().child("probe")
             this.sync(window, cx);
 
             // Terminal preview must be refused; dirty mod preview must be refused.
-            let err_term = this.run("tab.new", json!({"space": "sp1", "preview": true}), window, cx);
+            let err_term = this.run_as("tab.new", json!({"space": "sp1", "preview": true}), false, window, cx);
             assert!(err_term.get("error").is_some(), "expected terminal preview error: {err_term}");
-            let err_dirty = this.run("tab.new", json!({"space": "sp1", "mod": "preview_mod", "preview": true, "props": {"dirty": true}}), window, cx);
+            let err_dirty = this.run_as("tab.new", json!({"space": "sp1", "mod": "preview_mod", "preview": true, "props": {"dirty": true}}), false, window, cx);
             assert!(err_dirty.get("error").is_some(), "expected dirty preview error: {err_dirty}");
 
             // Read-only mod preview creates once, then replaces in place, then pins on tab.pin.
-            let p1 = this.run("tab.new", json!({"space": "sp1", "name": "a.rs", "mod": "preview_mod", "preview": true}), window, cx);
+            let p1 = this.run_as("tab.new", json!({"space": "sp1", "name": "a.rs", "mod": "preview_mod", "preview": true}), false, window, cx);
             let pv_id = p1["tab"].as_str().unwrap().to_owned();
-            let p2 = this.run("tab.new", json!({"space": "sp1", "name": "b.rs", "mod": "preview_mod", "preview": true}), window, cx);
+            let p2 = this.run_as("tab.new", json!({"space": "sp1", "name": "b.rs", "mod": "preview_mod", "preview": true}), false, window, cx);
             assert_eq!(p2["tab"].as_str(), Some(pv_id.as_str()));
             assert_eq!(p2["replaced"], json!(true));
-            this.run("tab.pin", json!({"id": pv_id}), window, cx);
+            this.run_as("tab.pin", json!({"id": pv_id}), false, window, cx);
             assert!(!this.model.tab(&pv_id).unwrap().preview);
 
             // tab.close_others keeps tb_keep + tb_idle + tb_unknown + tb_lost + tb_dirty + tb_settled;
             // closes tb_finished + tb_mod + pv_id.
-            let res = this.run("tab.close_others", json!({"id": "tb_keep"}), window, cx);
+            let res = this.run_as("tab.close_others", json!({"id": "tb_keep"}), false, window, cx);
             assert_eq!(res["closed"], json!(3));
             assert_eq!(res["skipped"], json!(5));
             let remaining: Vec<&str> = this.model.space("sp1").unwrap().tabs.iter().map(|t| t.id.as_str()).collect();
