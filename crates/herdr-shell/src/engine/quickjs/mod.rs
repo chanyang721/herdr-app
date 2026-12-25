@@ -1659,6 +1659,75 @@ impl ShellRuntime {
         })
     }
 
+    /// Pre-validates an application's manifest and JavaScript module syntax
+    /// (entry + static relative imports inside the app root) in an isolated
+    /// scratch QuickJS runtime without evaluating top-level code or calling
+    /// `init()`.
+    pub fn precheck_app(dir: &Path, entry: &str) -> Result<()> {
+        let root = crate::runtime::resolve_app_root(dir, entry)?;
+        if root.join(crate::plugin::MANIFEST_FILE).is_file() {
+            let _ = crate::plugin::PluginManifest::read(&root)?;
+        }
+        let mod_json = root.join("mod.json");
+        if mod_json.is_file() {
+            let text = std::fs::read_to_string(&mod_json)
+                .with_context(|| format!("reading {}", mod_json.display()))?;
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| anyhow!("mod.json:{}:{}: {e}", e.line(), e.column()))?;
+            if !value.is_object() {
+                anyhow::bail!("mod.json: expected a top-level object");
+            }
+        }
+        let scratch = rquickjs::Runtime::new().map_err(js_setup_error)?;
+        scratch.set_memory_limit(16 * 1024 * 1024);
+        scratch.set_max_stack_size(1024 * 1024);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        scratch.set_interrupt_handler(Some(Box::new(move || std::time::Instant::now() >= deadline)));
+        let context = JsContext::full(&scratch).map_err(js_setup_error)?;
+
+        let entry_path = root.join(entry).canonicalize()
+            .with_context(|| format!("reading module {}", root.join(entry).display()))?;
+        let mut queue = VecDeque::from([entry_path.clone()]);
+        let mut visited = HashSet::from([entry_path]);
+        const MAX_PRECHECK_FILES: usize = 64;
+
+        while let Some(file) = queue.pop_front() {
+            let source = read_module_source(&file)?;
+            let name = file.to_string_lossy().into_owned();
+            context.with(|ctx| -> Result<()> {
+                // Declare-only compiles ES module syntax without evaluating top-level code or init().
+                Module::declare(ctx.clone(), name.as_str(), source.as_str())
+                    .map(|_| ())
+                    .map_err(|error| anyhow!(CodeError::capture(&ctx, error)))
+            })?;
+
+            if visited.len() >= MAX_PRECHECK_FILES {
+                continue;
+            }
+            let base_dir = file.parent().unwrap_or(&root);
+            for spec in static_relative_imports(&source) {
+                let joined = base_dir.join(&spec);
+                let resolved = [joined.clone(), joined.with_extension("js")]
+                    .into_iter()
+                    .find(|candidate| candidate.is_file())
+                    .and_then(|candidate| candidate.canonicalize().ok());
+                let Some(target) = resolved else {
+                    anyhow::bail!("cannot resolve module `{spec}` from `{}`", file.display());
+                };
+                if !target.starts_with(&root) {
+                    anyhow::bail!(
+                        "module `{spec}` resolves outside the application directory `{}`",
+                        root.display()
+                    );
+                }
+                if visited.len() < MAX_PRECHECK_FILES && visited.insert(target.clone()) {
+                    queue.push_back(target);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Loads an application's JavaScript entry without exposing engine values.
     ///
     /// Reuses evaluated code for an unchanged revision, but returns a fresh
@@ -10702,15 +10771,97 @@ fn describe(ctx: &Ctx<'_>, error: JsError) -> String {
     describe_exception(&ctx.catch())
 }
 
+fn clean_module_name(name: &str) -> &str {
+    name.rsplit_once("?v=").map_or(name, |(path, _)| path)
+}
+
+fn format_exception_location(exception: &Exception<'_>) -> Option<String> {
+    let obj = exception.as_object();
+    let file = obj.get::<_, String>("fileName").ok().filter(|s| !s.is_empty());
+    let line = obj.get::<_, i32>("lineNumber").ok().filter(|&n| n > 0);
+    let col = obj.get::<_, i32>("columnNumber").ok().filter(|&n| n > 0);
+    match (file, line, col) {
+        (Some(file), Some(line), Some(col)) => Some(format!("{}:{line}:{col}", clean_module_name(&file))),
+        (Some(file), Some(line), None) => Some(format!("{}:{line}", clean_module_name(&file))),
+        (Some(file), None, _) => Some(clean_module_name(&file).to_owned()),
+        _ => None,
+    }
+}
+
+/// Extracts static relative `./` or `../` ES module specifiers while skipping
+/// line/block comments so pre-validation catches broken local imports without
+/// executing module code.
+fn static_relative_imports(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut cleaned = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    cleaned.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = source[i..].chars().next().unwrap();
+        cleaned.push(ch);
+        i += ch.len_utf8();
+    }
+    let mut out = Vec::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim_start();
+        if !(trimmed.starts_with("import ") || trimmed.starts_with("import{")
+            || trimmed.starts_with("import\"") || trimmed.starts_with("import'")
+            || trimmed.starts_with("export "))
+        {
+            continue;
+        }
+        let tail = if let Some((_, after_from)) = trimmed.split_once(" from ") {
+            after_from.trim_start()
+        } else if let Some(after_import) = trimmed.strip_prefix("import") {
+            let t = after_import.trim_start();
+            if t.starts_with('"') || t.starts_with('\'') { t } else { continue }
+        } else {
+            continue;
+        };
+        let Some(quote) = tail.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            continue;
+        };
+        if let Some(end) = tail[1..].find(quote) {
+            let spec = &tail[1..1 + end];
+            if spec.starts_with("./") || spec.starts_with("../") {
+                out.push(spec.to_owned());
+            }
+        }
+    }
+    out
+}
+
 fn describe_exception(value: &Value<'_>) -> String {
     match value.as_exception() {
-        Some(exception) => match exception.stack() {
-            Some(stack) => format!(
-                "{}\n{stack}",
-                exception.message().unwrap_or_else(|| "error".into())
-            ),
-            None => exception.message().unwrap_or_else(|| "error".into()),
-        },
+        Some(exception) => {
+            let message = exception.message().unwrap_or_else(|| "error".into());
+            let location = format_exception_location(&exception);
+            let headline = match location {
+                Some(loc) if !message.contains(&loc) => format!("{loc}: {message}"),
+                _ => message,
+            };
+            match exception.stack() {
+                Some(stack) if !stack.trim().is_empty() => format!("{headline}\n{stack}"),
+                _ => headline,
+            }
+        }
         None => format!("{value:?}"),
     }
 }
@@ -12192,5 +12343,39 @@ mod reserved_element_method_tests {
                 "the prelude no longer defines `{name}`"
             );
         }
+    }
+
+    #[test]
+    fn precheck_app_catches_syntax_import_and_manifest_errors_without_running_code() {
+        let root = std::env::temp_dir().join(format!("herdr-shell-precheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Valid module whose top-level code would throw if evaluated: precheck must NOT eval or run init().
+        std::fs::write(root.join("helper.js"), "export const x = 1;\n").unwrap();
+        std::fs::write(
+            root.join("main.js"),
+            "import { x } from './helper.js';\nthrow new Error('top-level must not execute during precheck');\nexport default class { init() { throw new Error('init must not execute'); } render() { return x; } }\n",
+        ).unwrap();
+        super::ShellRuntime::precheck_app(&root, "main.js").expect("valid syntax must pass without eval");
+
+        // Syntax error in imported helper must fail with file:line.
+        std::fs::write(root.join("helper.js"), "export const x = (\n  1 + ;\n").unwrap();
+        let err = super::ShellRuntime::precheck_app(&root, "main.js").unwrap_err().to_string();
+        assert!(err.contains("helper.js:2"), "expected helper.js:2 in `{err}`");
+
+        // Missing relative import must fail before touching live copies.
+        std::fs::write(root.join("helper.js"), "export const x = 1;\n").unwrap();
+        std::fs::write(root.join("main.js"), "import './missing.js';\nexport default class {}\n").unwrap();
+        let err = super::ShellRuntime::precheck_app(&root, "main.js").unwrap_err().to_string();
+        assert!(err.contains("./missing.js"), "expected missing import in `{err}`");
+
+        // Broken mod.json must report mod.json:line:col.
+        std::fs::write(root.join("main.js"), "export default class {}\n").unwrap();
+        std::fs::write(root.join("mod.json"), "{\n  \"place\": \n}").unwrap();
+        let err = super::ShellRuntime::precheck_app(&root, "main.js").unwrap_err().to_string();
+        assert!(err.contains("mod.json:3:"), "expected mod.json:line:col in `{err}`");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
