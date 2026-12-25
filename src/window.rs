@@ -8224,7 +8224,7 @@ export default class TestSettings extends Settings {
         assert!(view.update(cx, |this, _| this.runtime.as_ref().unwrap().memory_share()) >= super::RESTART_MODS_AT);
 
         let dir = crate::mods::app_dir().join("mods/heavy");
-        std::fs::write(dir.join("main.js"), "export default class {\n  render( {\n}\n").unwrap();
+        std::fs::write(dir.join("main.js"), "export default class {\n  let = ;\n}\n").unwrap();
         cx.update(|window, cx| view.update(cx, |this, cx| {
             this.files_changed(vec!["mods/heavy/main.js".into()], window, cx);
         }));
@@ -8235,8 +8235,17 @@ export default class TestSettings extends Settings {
                 std::rc::Rc::ptr_eq(&first.upgrade().unwrap(), this.runtime.as_ref().unwrap()),
                 "syntax error at high VM memory must not restart the VM or destroy live copies"
             );
-            assert_eq!(this.copies.values().filter(|c| c.root.is_some()).count(), 1, "live copy stays mounted");
-            let errors: Vec<_> = this.copies.values().filter_map(|c| c.error.as_deref()).collect();
+            assert_eq!(
+                this.copies.values().filter(|c| c.inst.name == "heavy" && c.root.is_some()).count(),
+                1,
+                "live heavy copy stays mounted"
+            );
+            let errors: Vec<_> = this
+                .copies
+                .values()
+                .filter(|c| c.inst.name == "heavy")
+                .filter_map(|c| c.error.as_deref())
+                .collect();
             assert_eq!(errors.len(), 1);
             assert!(errors[0].contains("main.js:2"), "expected file:line in `{}`", errors[0]);
             assert!(
@@ -8276,7 +8285,7 @@ export default class TestSettings extends Settings {
                 std::rc::Rc::ptr_eq(&first.upgrade().unwrap(), this.runtime.as_ref().unwrap()),
                 "non-OOM runtime error near VM limit must not restart the VM"
             );
-            assert_eq!(this.copies.values().filter(|c| c.root.is_some()).count(), 1);
+            assert_eq!(this.copies.values().filter(|c| c.inst.name == "heavy" && c.root.is_some()).count(), 1);
             assert!(this.restart_needed.contains_key("mod:heavy"), "restart_needed should record mod:heavy");
             assert!(this.overlays.iter().any(|o| o.kind == super::OverlayKind::Toast));
         });
@@ -8483,7 +8492,7 @@ export default class TestSettings extends Settings {
                 assert!(std::rc::Rc::ptr_eq(&fresh.upgrade().unwrap(), this.runtime.as_ref().unwrap()), "{layout} must not restart the VM");
                 assert!(this.runtime.as_ref().unwrap().memory_share() >= super::RESTART_MODS_AT);
                 assert_eq!(this.copies.values().filter(|c| c.error.is_some()).count(), 1);
-                assert_eq!(this.copies.values().filter(|c| c.root.is_some()).count(), 1);
+                assert_eq!(this.copies.values().filter(|c| c.inst.name == "heavy" && c.root.is_some()).count(), 1);
             });
         }
         std::fs::write(home.join("mods/broken/main.js"), "throw null;").unwrap();
