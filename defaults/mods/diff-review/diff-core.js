@@ -154,8 +154,9 @@ export function formatBatchCommentsWithMeta(comments, { maxChars = 6000 } = {}) 
     const id = item?.id ?? idx;
     const path = String(item?.path ?? "").trim();
     const line = Number(item?.line);
-    const body = String(item?.body ?? "").replace(/\s+/g, " ").trim();
-    if (!path || !Number.isInteger(line) || line < 1 || !body) {
+    const rawBody = String(item?.body ?? "").replace(/\s+/g, " ");
+    const body = item?.continued ? rawBody.trimEnd() : rawBody.trim();
+    if (!path || !Number.isInteger(line) || line < 1 || !body.trim()) {
       skippedInvalid++;
       continue;
     }
@@ -165,8 +166,8 @@ export function formatBatchCommentsWithMeta(comments, { maxChars = 6000 } = {}) 
     let row = `${prefix}${body}`;
     if (used + row.length + 1 > maxChars) {
       // Never stall the queue or discard unsent text when a single comment alone exceeds maxChars:
-      // emit a bounded head chunk and return the unsent tail in `partial` so the caller keeps it
-      // staged for the next send/copy.
+      // emit a bounded head chunk (never splitting a UTF-16 surrogate pair) and return the exact
+      // unsent tail in `partial` so the caller keeps it staged for the next send/copy.
       if (includedIds.length === 0 && !partial) {
         let basePrefix = prefix;
         if (used + basePrefix.length + 4 > maxChars) {
@@ -174,18 +175,26 @@ export function formatBatchCommentsWithMeta(comments, { maxChars = 6000 } = {}) 
         }
         const avail = maxChars - used - 1 - basePrefix.length;
         if (avail >= 2) {
-          const cut = Math.max(1, avail - 1);
-          const head = body.slice(0, cut);
-          const remainder = body.slice(cut).trimStart();
-          row = remainder ? `${basePrefix}${head}…` : `${basePrefix}${head}`;
-          lines.push(row);
-          if (remainder) {
-            partial = { id, remainder };
-          } else {
-            includedIds.push(id);
+          let cut = avail - 1;
+          if (cut > 0 && cut < body.length) {
+            const code = body.charCodeAt(cut - 1);
+            if (code >= 0xd800 && code <= 0xdbff) {
+              cut -= 1;
+            }
           }
-          used += row.length + 1;
-          continue;
+          if (cut >= 1) {
+            const head = body.slice(0, cut);
+            const remainder = body.slice(cut);
+            row = remainder ? `${basePrefix}${head}…` : `${basePrefix}${head}`;
+            lines.push(row);
+            if (remainder) {
+              partial = { id, remainder, continued: true };
+            } else {
+              includedIds.push(id);
+            }
+            used += row.length + 1;
+            continue;
+          }
         }
       }
       continue;
@@ -208,7 +217,7 @@ export function applyBatchResult(comments, { includedIds = [], partial = null } 
   for (const comment of comments) {
     if (sentSet.has(comment.id)) continue;
     if (partial && comment.id === partial.id) {
-      out.push({ ...comment, body: partial.remainder });
+      out.push({ ...comment, body: partial.remainder, continued: true });
     } else {
       out.push(comment);
     }

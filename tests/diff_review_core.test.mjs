@@ -104,3 +104,20 @@ test("formatBatchCommentsWithMeta splits an oversize comment across batches with
   assert.equal(deliveredFor1.join(""), fullBody);
   assert.equal(delivered2, true);
 });
+
+test("formatBatchCommentsWithMeta preserves boundary spaces and UTF-16 surrogate pairs across batches", () => {
+  for (const body of ["a".repeat(5964) + " bbbbb", "a".repeat(5963) + "😀bbbbb"]) {
+    let queue = [{ id: 1, path: "a.py", line: 1, snippet: "", body }];
+    const pieces = [];
+    for (let step = 0; step < 4 && queue.length > 0; step++) {
+      const batch = formatBatchCommentsWithMeta(queue, { maxChars: 6000 });
+      assert.ok(batch.text.length <= 6000);
+      assert.equal(Buffer.from(batch.text, "utf8").toString("utf8"), batch.text, "valid UTF-8 without lone surrogates");
+      const line = batch.text.split("\n")[1];
+      pieces.push(line.split(" — ", 2)[1].replace(/…$/, ""));
+      queue = applyBatchResult(queue, batch);
+    }
+    assert.equal(queue.length, 0);
+    assert.equal(pieces.join(""), body);
+  }
+});
