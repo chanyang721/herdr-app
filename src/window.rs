@@ -21,6 +21,7 @@ use crate::terminal::{TerminalEvent, TerminalView, scroll_target};
 use crate::window_state::{COVER_DELAY, WindowHealth, is_interrupt_or_timeout};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_base::FocusTrapElement;
 use herdr_shell::action::ShellAction;
 use herdr_shell::{ShellRoot, ShellRuntime, Watcher};
 use serde_json::{Value, json};
