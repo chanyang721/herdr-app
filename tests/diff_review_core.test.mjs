@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseUnifiedDiff, wordDiff, buildSplitRows, formatBatchComments } from "../defaults/mods/diff-review/diff-core.js";
+import { parseUnifiedDiff, wordDiff, buildSplitRows, formatBatchComments, formatBatchCommentsWithMeta } from "../defaults/mods/diff-review/diff-core.js";
 
 test("parseUnifiedDiff + buildSplitRows pairs modified lines with intra-line word diffs", () => {
   const sample = [
@@ -47,4 +47,35 @@ test("wordDiff handles Korean tokens and formatBatchComments matches A3 place_th
     { path: "", line: 0, snippet: "", body: "invalid skipped" },
   ]);
   assert.equal(msg, "Inline review comments:\n- src/auth.py:11 `return check_new(user)` — handle None user");
+});
+
+test("parseUnifiedDiff preserves deleted lines starting with --- inside hunks and keeps line numbers accurate", () => {
+  const sqlDiff = [
+    "diff --git a/schema.sql b/schema.sql",
+    "index 1111111..2222222 100644",
+    "--- a/schema.sql",
+    "+++ b/schema.sql",
+    "@@ -5,3 +5,2 @@",
+    " SELECT 1;",
+    "--- old comment",
+    " SELECT 2;",
+  ].join("\n");
+
+  const files = parseUnifiedDiff(sqlDiff);
+  assert.equal(files.length, 1);
+  assert.equal(files[0].removed, 1);
+  assert.equal(files[0].rows.length, 4);
+  assert.deepEqual(files[0].rows[2], { kind: "-", oldNum: 6, newNum: null, text: "-- old comment" });
+  assert.deepEqual(files[0].rows[3], { kind: " ", oldNum: 7, newNum: 6, text: "SELECT 2;" });
+});
+
+test("formatBatchCommentsWithMeta reports exact includedIds when capped by maxChars", () => {
+  const items = [
+    { id: 10, path: "a.py", line: 1, snippet: "foo()", body: "first comment" },
+    { id: 11, path: "b.py", line: 2, snippet: "bar()", body: "second comment that overflows cap" },
+  ];
+  const res = formatBatchCommentsWithMeta(items, { maxChars: 75 });
+  assert.deepEqual(res.includedIds, [10]);
+  assert.ok(res.text.includes("a.py:1"));
+  assert.ok(!res.text.includes("b.py:2"));
 });

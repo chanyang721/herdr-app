@@ -16,6 +16,7 @@ export function parseUnifiedDiff(raw) {
   if (typeof raw !== "string" || !raw.trim()) return files;
   const lines = raw.replace(/\r\n/g, "\n").split("\n");
   let current = null;
+  let inHunk = false;
   let oldLine = 0;
   let newLine = 0;
 
@@ -29,18 +30,20 @@ export function parseUnifiedDiff(raw) {
         removed: 0,
         rows: [],
       };
+      inHunk = false;
       files.push(current);
       continue;
     }
     if (!current) continue;
-    if (line.startsWith("--- ") || line.startsWith("+++ ") || line.startsWith("index ") || line.startsWith("new file ") || line.startsWith("deleted file ")) {
-      continue;
-    }
     const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
     if (hunk) {
+      inHunk = true;
       oldLine = Number(hunk[1]);
       newLine = Number(hunk[2]);
       current.rows.push({ kind: "@", oldNum: null, newNum: null, text: line });
+      continue;
+    }
+    if (!inHunk) {
       continue;
     }
     if (line.startsWith("-")) {
@@ -134,23 +137,41 @@ export function buildSplitRows(rows) {
 
 /**
  * Format draft inline comments into a structured batch message compatible with A3 `place_threads`
- * (`path:line \`snippet\` — comment`).
+ * (`path:line \`snippet\` — comment`), returning both the bounded payload and the exact list of
+ * included comment IDs (or indices) so truncated/concurrent comments are never dropped on send.
  */
-export function formatBatchComments(comments, { maxChars = 6000 } = {}) {
-  if (!Array.isArray(comments) || comments.length === 0) return "";
+export function formatBatchCommentsWithMeta(comments, { maxChars = 6000 } = {}) {
+  if (!Array.isArray(comments) || comments.length === 0) {
+    return { text: "", includedIds: [], skippedInvalid: 0 };
+  }
   const lines = ["Inline review comments:"];
+  const includedIds = [];
   let used = lines[0].length;
-  for (const item of comments) {
+  let skippedInvalid = 0;
+  for (let idx = 0; idx < comments.length; idx++) {
+    const item = comments[idx];
     const path = String(item?.path ?? "").trim();
     const line = Number(item?.line);
     const body = String(item?.body ?? "").replace(/\s+/g, " ").trim();
-    if (!path || !Number.isInteger(line) || line < 1 || !body) continue;
+    if (!path || !Number.isInteger(line) || line < 1 || !body) {
+      skippedInvalid++;
+      continue;
+    }
     const rawSnippet = String(item?.snippet ?? "").replace(/[`\r\n]/g, " ").trim().slice(0, 80);
     const snippetPart = rawSnippet.length >= 3 ? ` \`${rawSnippet}\`` : "";
     const row = `- ${path}:${line}${snippetPart} — ${body}`;
     if (used + row.length + 1 > maxChars) break;
     lines.push(row);
+    includedIds.push(item.id ?? idx);
     used += row.length + 1;
   }
-  return lines.length > 1 ? lines.join("\n") : "";
+  return {
+    text: lines.length > 1 ? lines.join("\n") : "",
+    includedIds,
+    skippedInvalid,
+  };
+}
+
+export function formatBatchComments(comments, options) {
+  return formatBatchCommentsWithMeta(comments, options).text;
 }

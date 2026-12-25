@@ -5,7 +5,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, hc, checking, theme, settings } from "herdr";
-import { parseUnifiedDiff, buildSplitRows, formatBatchComments } from "./diff-core.js";
+import { parseUnifiedDiff, buildSplitRows, formatBatchCommentsWithMeta } from "./diff-core.js";
 
 const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 
@@ -22,7 +22,9 @@ export default class DiffReview extends View {
     this.mode = "split"; // "split" | "unified"
     this.files = [];
     this.selected = 0;
-    this.comments = []; // [{ path, line, snippet, body }]
+    this.comments = []; // [{ id, path, line, snippet, body }]
+    this.nextCommentId = 1;
+    this.diffSource = null; // { cwd, on, terminal } bound when diff is loaded
     this.draftTarget = null;
     this.loading = false;
     this.sending = false;
@@ -53,6 +55,12 @@ export default class DiffReview extends View {
           this.error = (res?.stderr || "git diff failed").trim().slice(0, 200);
           this.files = [];
         } else {
+          const switchedRepo = this.diffSource && (this.diffSource.cwd !== loc.cwd || this.diffSource.on !== loc.on);
+          if (switchedRepo) {
+            this.comments = [];
+            this.draftTarget = null;
+          }
+          this.diffSource = { cwd: loc.cwd, on: loc.on, terminal: loc.terminal };
           this.files = parseUnifiedDiff(res.stdout || "");
           this.selected = Math.min(this.selected, Math.max(0, this.files.length - 1));
         }
@@ -70,7 +78,7 @@ export default class DiffReview extends View {
     if (!this.draftTarget) return;
     const body = this.input.value().trim();
     if (!body) return;
-    this.comments.push({ ...this.draftTarget, body });
+    this.comments.push({ id: this.nextCommentId++, ...this.draftTarget, body });
     this.input.set_value("");
     this.draftTarget = null;
     this.notice = `${this.comments.length} comment(s) staged`;
@@ -79,12 +87,17 @@ export default class DiffReview extends View {
 
   sendBatch(cx) {
     if (this.sending || !this.comments.length) return;
-    const payload = formatBatchComments(this.comments);
-    if (!payload) return;
-    const loc = activeLocation();
-    if (!loc.terminal) {
+    const { text: payload, includedIds } = formatBatchCommentsWithMeta(this.comments);
+    if (!payload || !includedIds.length) return;
+    const sentSet = new Set(includedIds);
+    const targetTerminal = this.diffSource?.terminal ?? null;
+    if (!targetTerminal) {
       cx.write_to_clipboard(payload);
-      this.notice = "No target terminal; copied comments to clipboard";
+      this.comments = this.comments.filter(c => !sentSet.has(c.id));
+      const left = this.comments.length;
+      this.notice = left
+        ? `No source terminal; copied ${includedIds.length} comment(s) to clipboard (${left} remaining)`
+        : "No source terminal; copied comments to clipboard";
       cx.notify();
       return;
     }
@@ -93,10 +106,13 @@ export default class DiffReview extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const res = await hc(["send", "--", loc.terminal, payload]);
+        const res = await hc(["send", "--", targetTerminal, payload]);
         if (res?.code === 0) {
-          this.comments = [];
-          this.notice = `Sent review comments to ${loc.terminal}`;
+          this.comments = this.comments.filter(c => !sentSet.has(c.id));
+          const left = this.comments.length;
+          this.notice = left
+            ? `Sent ${includedIds.length} comment(s) to ${targetTerminal} (${left} remaining)`
+            : `Sent ${includedIds.length} comment(s) to ${targetTerminal}`;
         } else {
           this.error = (res?.stderr || "hc send failed").trim().slice(0, 200);
         }
@@ -120,12 +136,47 @@ export default class DiffReview extends View {
     );
   }
 
+  renderRow(file, splitRows, unifiedRows, i, t) {
+    if (this.mode === "split") {
+      const row = splitRows[i];
+      if (!row) return div().h(20);
+      if (row.kind === "@") {
+        return div().id(`split-hunk-${i}`).h(20).px(8).bg(t.chrome).text_color(t.muted).child(row.hunk || "");
+      }
+      const pick = (side) => (_e, cx) => {
+        const target = side === "right" ? row.right : row.left;
+        if (!target?.num) return;
+        this.draftTarget = { path: file.path, line: target.num, snippet: target.text };
+        cx.notify();
+      };
+      return h_flex().w_full().h(20).gap(4)
+        .child(h_flex().id(`split-left-${i}`).flex_1().min_w(0).px(6).gap(6).cursor_pointer().on_click(pick("left"))
+          .child(div().w(36).text_color(t.dim).child(row.left?.num ? String(row.left.num) : ""))
+          .child(row.left ? this.renderSegments(`l-${i}`, row.left.segments, t.hover) : div()))
+        .child(h_flex().id(`split-right-${i}`).flex_1().min_w(0).px(6).gap(6).border_l(1).border_color(t.border).cursor_pointer().on_click(pick("right"))
+          .child(div().w(36).text_color(t.dim).child(row.right?.num ? String(row.right.num) : ""))
+          .child(row.right ? this.renderSegments(`r-${i}`, row.right.segments, t.selected) : div()));
+    }
+    const row = unifiedRows[i];
+    if (!row) return div().h(20);
+    const lineNum = row.newNum ?? row.oldNum;
+    return h_flex().id(`unified-row-${i}`).w_full().h(20).px(8).gap(8).cursor_pointer()
+      .on_click((_e, cx) => {
+        if (!lineNum) return;
+        this.draftTarget = { path: file.path, line: lineNum, snippet: row.text };
+        cx.notify();
+      })
+      .child(div().w(36).text_color(t.dim).child(lineNum ? String(lineNum) : ""))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(`${row.kind === "@" ? "" : row.kind}${row.text}`));
+  }
+
   render(_cx) {
     const t = theme();
-    const font = settings().terminal_font_family;
+    const font = settings().font_family ?? "JetBrains Mono";
     const file = this.files[this.selected] ?? null;
     const splitRows = file && this.mode === "split" ? buildSplitRows(file.rows) : [];
     const unifiedRows = file && this.mode === "unified" ? file.rows : [];
+    const rowCount = this.mode === "split" ? splitRows.length : unifiedRows.length;
 
     const header = h_flex().h(34).px(10).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome)
       .child(div().font_semibold().text_size(12.5).text_color(t.foreground).child("Diff Review"))
@@ -157,43 +208,20 @@ export default class DiffReview extends View {
 
     const diffBody = !file
       ? div().flex_1().p(16).text_size(12.5).text_color(t.muted).child(this.error || (this.loading ? "Loading diff..." : "Working tree has no unstaged diff."))
-      : v_flex().flex_1().min_w(0).font_family(font).text_size(11.5)
+      : v_flex().flex_1().min_w(0).min_h(0).font_family(font).text_size(11.5)
           .child(v_virtual_list(
             "diff-rows",
-            this.mode === "split" ? splitRows.length : unifiedRows.length,
+            rowCount,
             20,
-            (i) => {
-              if (this.mode === "split") {
-                const row = splitRows[i];
-                if (row.kind === "@") {
-                  return div().px(8).bg(t.chrome).text_color(t.muted).child(row.hunk || "");
-                }
-                const pick = (side) => (_e, cx) => {
-                  const target = side === "right" ? row.right : row.left;
-                  if (!target?.num) return;
-                  this.draftTarget = { path: file.path, line: target.num, snippet: target.text };
-                  cx.notify();
-                };
-                return h_flex().w_full().h(20).gap(4)
-                  .child(h_flex().id(`split-left-${i}`).flex_1().min_w(0).px(6).gap(6).cursor_pointer().on_click(pick("left"))
-                    .child(div().w(36).text_color(t.dim).child(row.left?.num ? String(row.left.num) : ""))
-                    .child(row.left ? this.renderSegments(`l-${i}`, row.left.segments, t.hover) : div()))
-                  .child(h_flex().id(`split-right-${i}`).flex_1().min_w(0).px(6).gap(6).border_l(1).border_color(t.border).cursor_pointer().on_click(pick("right"))
-                    .child(div().w(36).text_color(t.dim).child(row.right?.num ? String(row.right.num) : ""))
-                    .child(row.right ? this.renderSegments(`r-${i}`, row.right.segments, t.selected) : div()));
+            (i) => `${this.mode}-${i}`,
+            (range) => {
+              const items = [];
+              for (let i = range.start; i < range.end; i++) {
+                items.push(this.renderRow(file, splitRows, unifiedRows, i, t));
               }
-              const row = unifiedRows[i];
-              const lineNum = row.newNum ?? row.oldNum;
-              return h_flex().id(`unified-row-${i}`).w_full().h(20).px(8).gap(8).cursor_pointer()
-                .on_click((_e, cx) => {
-                  if (!lineNum) return;
-                  this.draftTarget = { path: file.path, line: lineNum, snippet: row.text };
-                  cx.notify();
-                })
-                .child(div().w(36).text_color(t.dim).child(lineNum ? String(lineNum) : ""))
-                .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(`${row.kind === "@" ? "" : row.kind}${row.text}`));
+              return items;
             }
-          ));
+          ).size_full());
 
     const composer = this.draftTarget
       ? h_flex().p(8).gap(8).border_t(1).border_color(t.border).bg(t.chrome).items_center()
