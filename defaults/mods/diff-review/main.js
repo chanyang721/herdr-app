@@ -4,7 +4,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, v_virtual_list } from "gpui-base";
-import { spaces, panes, focused, exec, theme, settings } from "herdr";
+import { spaces, panes, focused, exec, hc, checking, theme, settings } from "herdr";
 import { parseUnifiedDiff, buildSplitRows, formatBatchComments } from "./diff-core.js";
 
 const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -30,7 +30,7 @@ export default class DiffReview extends View {
     this.error = "";
     this.input = InputState.new({ placeholder: "Add inline comment and press Enter..." });
     this.input.on("submit", (_e, cx) => this.saveDraftComment(cx));
-    this.refresh(cx);
+    if (!checking()) this.refresh(cx);
   }
 
   refresh(cx) {
@@ -93,7 +93,7 @@ export default class DiffReview extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const res = await exec("hc", ["send", loc.terminal, payload]);
+        const res = await hc(["send", "--", loc.terminal, payload]);
         if (res?.code === 0) {
           this.comments = [];
           this.notice = `Sent review comments to ${loc.terminal}`;
@@ -109,11 +109,11 @@ export default class DiffReview extends View {
     });
   }
 
-  renderSegments(segments, accentBg, t) {
+  renderSegments(rowKey, segments, accentBg) {
     return h_flex().min_w(0).overflow_hidden().children(
       segments.map((seg, idx) =>
         div()
-          .id(`seg-${idx}`)
+          .id(`seg-${rowKey}-${idx}`)
           .when(seg.changed, el => el.bg(accentBg).rounded(2))
           .child(seg.text || " ")
       )
@@ -175,16 +175,16 @@ export default class DiffReview extends View {
                   cx.notify();
                 };
                 return h_flex().w_full().h(20).gap(4)
-                  .child(h_flex().flex_1().min_w(0).px(6).gap(6).cursor_pointer().on_click(pick("left"))
+                  .child(h_flex().id(`split-left-${i}`).flex_1().min_w(0).px(6).gap(6).cursor_pointer().on_click(pick("left"))
                     .child(div().w(36).text_color(t.dim).child(row.left?.num ? String(row.left.num) : ""))
-                    .child(row.left ? this.renderSegments(row.left.segments, t.hover, t) : div()))
-                  .child(h_flex().flex_1().min_w(0).px(6).gap(6).border_l(1).border_color(t.border).cursor_pointer().on_click(pick("right"))
+                    .child(row.left ? this.renderSegments(`l-${i}`, row.left.segments, t.hover) : div()))
+                  .child(h_flex().id(`split-right-${i}`).flex_1().min_w(0).px(6).gap(6).border_l(1).border_color(t.border).cursor_pointer().on_click(pick("right"))
                     .child(div().w(36).text_color(t.dim).child(row.right?.num ? String(row.right.num) : ""))
-                    .child(row.right ? this.renderSegments(row.right.segments, t.selected, t) : div()));
+                    .child(row.right ? this.renderSegments(`r-${i}`, row.right.segments, t.selected) : div()));
               }
               const row = unifiedRows[i];
               const lineNum = row.newNum ?? row.oldNum;
-              return h_flex().w_full().h(20).px(8).gap(8).cursor_pointer()
+              return h_flex().id(`unified-row-${i}`).w_full().h(20).px(8).gap(8).cursor_pointer()
                 .on_click((_e, cx) => {
                   if (!lineNum) return;
                   this.draftTarget = { path: file.path, line: lineNum, snippet: row.text };

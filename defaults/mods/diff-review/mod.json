@@ -1,7 +1,1 @@
-{
-  "name": "diff-review",
-  "version": "0.1.0",
-  "entry": "main.js",
-  "about": "On-demand Unified/Split git diff viewer with intra-line word diff and inline comment batch send (zero idle polling)",
-  "permissions": ["exec", "clipboard"]
-}
+{ "place": "none", "title": "Diff review" }

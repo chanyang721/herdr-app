@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseUnifiedDiff, wordDiff, buildSplitRows, formatBatchComments } from "./diff-core.js";
+import { parseUnifiedDiff, wordDiff, buildSplitRows, formatBatchComments } from "../defaults/mods/diff-review/diff-core.js";
 
 test("parseUnifiedDiff + buildSplitRows pairs modified lines with intra-line word diffs", () => {
   const sample = [
