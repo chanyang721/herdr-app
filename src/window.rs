@@ -2166,9 +2166,14 @@ impl AppWindow {
                         }
                     });
                 } else if !self.health.restarting {
-                    if self.health.record_unrecovered(BTreeSet::from([copy.inst.name.clone()]), msg, Instant::now()) {
-                        self.schedule_cover_wakeup(cx);
-                    }
+                    let name = copy.inst.name.clone();
+                    cx.defer_in(window, move |this, _window, cx| {
+                        if !this.health.restarting
+                            && this.health.record_unrecovered(BTreeSet::from([name]), msg, Instant::now())
+                        {
+                            this.schedule_cover_wakeup(cx);
+                        }
+                    });
                 }
             }
         }
@@ -4799,6 +4804,7 @@ impl AppWindow {
                     None => self.copies.get(&o.slot).map(|c| c.inst.name.clone()),
                 }).collect::<Vec<_>>(),
                 "errors": errors,
+                "health": self.health.status_json(Instant::now()),
             });
         }
         json!({ "error": "expected { do }, { ls }, { commands } or { status }" })
@@ -4843,7 +4849,7 @@ impl AppWindow {
                 json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
             })
             .collect();
-        json!({ "spaces": spaces, "recent": m.recent, "health": self.health.status_json(Instant::now()) })
+        json!({ "spaces": spaces, "recent": m.recent })
     }
 
     // ---- mods on disk ----------------------------------------------------
@@ -4953,7 +4959,7 @@ impl AppWindow {
             && self.copies.values().any(|c| edited.contains(&c.inst.name) && loaded.contains(&c.id))
         {
             if self.health.cooldown_elapsed(Instant::now()) && self.copies.values().all(|c| c.error.is_none()) {
-                self.restart_mods(window, cx);
+                self.restart_mods_inner(true, window, cx);
                 return;
             }
             if self.recover_mods(&edited, Some("mod VM memory near limit".into()), window, cx) {
@@ -5017,7 +5023,7 @@ impl AppWindow {
             Err(e) => {
                 let msg = format!("could not start a new script runtime: {e:#}");
                 tracing::error!("{msg}");
-                if self.health.record_unrecovered(BTreeSet::new(), msg, Instant::now()) {
+                if self.health.record_failed_restart(msg, Instant::now()) {
                     self.schedule_cover_wakeup(cx);
                 }
                 return false;

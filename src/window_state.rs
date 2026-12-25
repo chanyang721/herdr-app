@@ -113,6 +113,22 @@ impl WindowHealth {
         self.enter_degraded(reason, now)
     }
 
+    /// Records a failed VM replacement (e.g. `ShellRuntime::replace_default` returned `Err`).
+    /// Consumes the cooldown window so repeated failures do not spin, and enters `Degraded`.
+    pub fn record_failed_restart(&mut self, reason: String, now: Instant) -> bool {
+        self.restarting = false;
+        let in_window = self
+            .last_recovery
+            .is_some_and(|last| now.saturating_duration_since(last) < RECOVERY_COOLDOWN);
+        self.auto_recoveries = if in_window {
+            self.auto_recoveries.saturating_add(1).min(MAX_AUTO_RECOVERIES)
+        } else {
+            1
+        };
+        self.last_recovery = Some(now);
+        self.enter_degraded(reason, now)
+    }
+
     fn enter_degraded(&mut self, reason: String, now: Instant) -> bool {
         match &self.phase {
             Phase::Degraded { since, .. } => {
@@ -227,5 +243,27 @@ mod tests {
         h.finish_restart(BTreeSet::new(), None, t_later, false);
         assert_eq!(h.phase, Phase::Healthy);
         assert!(!h.is_inert(t_later + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn failed_restart_and_automatic_proactive_restart_both_enforce_cooldown() {
+        let t0 = Instant::now();
+        let mut h = WindowHealth::default();
+        let mod_a = BTreeSet::from(["alpha".to_owned()]);
+
+        // Failed VM creation consumes cooldown budget and enters Degraded.
+        assert!(h.record_failed_restart("could not start runtime".into(), t0));
+        assert!(!h.can_auto_recover(&mod_a, t0 + Duration::from_secs(5)));
+        assert!(!h.cooldown_elapsed(t0 + Duration::from_secs(5)));
+        assert_eq!(h.cover_reason(t0 + Duration::from_secs(8)), Some("could not start runtime"));
+
+        // After cooldown, a proactive automatic high-memory restart also sets cooldown even on clean success.
+        let t1 = t0 + RECOVERY_COOLDOWN + Duration::from_secs(1);
+        assert!(h.cooldown_elapsed(t1));
+        h.begin_restart();
+        h.finish_restart(BTreeSet::new(), None, t1, true);
+        assert_eq!(h.phase, Phase::Healthy);
+        assert!(!h.cooldown_elapsed(t1 + Duration::from_secs(10)));
+        assert!(!h.can_auto_recover(&mod_a, t1 + Duration::from_secs(10)));
     }
 }
