@@ -5042,13 +5042,18 @@ impl AppWindow {
         let healthy_before = self.copies.values().all(|c| c.error.is_none());
         let high_memory_before = runtime.memory_share() >= RESTART_MODS_AT;
         let mut exhausted = BTreeSet::new();
+        let mut has_non_oom_error = false;
         let mut reload_errors: BTreeMap<String, String> = BTreeMap::new();
         for copy in self.copies.values_mut().filter(|c| valid_edited.contains(&c.inst.name) && loaded.contains(&c.id)) {
             let Some(root) = &copy.root else { continue };
             let near_limit = runtime.memory_share() >= RESTART_MODS_AT;
             let error = runtime.reload_now(root, window, cx).err();
-            if error.as_ref().is_some_and(out_of_memory) {
-                exhausted.insert(copy.inst.name.clone());
+            if let Some(err) = error.as_ref() {
+                if out_of_memory(err) {
+                    exhausted.insert(copy.inst.name.clone());
+                } else {
+                    has_non_oom_error = true;
+                }
             }
             let error = error.map(|e| format!("{e:#}"));
             if let Some(e) = &error {
@@ -5058,13 +5063,15 @@ impl AppWindow {
                     let note = format!("mod '{}' failed to reload while VM memory is high; previous view kept", copy.inst.name);
                     self.restart_needed.insert(format!("mod:{}", copy.inst.name), note);
                 }
-            } else {
-                self.restart_needed.remove(&format!("mod:{}", copy.inst.name));
             }
             copy.error = error;
         }
+        for name in &valid_edited {
+            if !reload_errors.contains_key(name) {
+                self.restart_needed.remove(&format!("mod:{name}"));
+            }
+        }
         let mut recovered = false;
-        let has_non_oom_error = reload_errors.keys().any(|name| !exhausted.contains(name));
         if !exhausted.is_empty() {
             if !precheck_failed.is_empty() || has_non_oom_error {
                 for name in &exhausted {
