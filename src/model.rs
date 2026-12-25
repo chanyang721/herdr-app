@@ -1222,7 +1222,7 @@ mod tests {
     fn preview_tabs_replace_in_place_and_pin_on_pin_move_split_settle_or_dirty() {
         let mut m = model_with_one();
         // Create a read-only preview mod tab.
-        let mut pv = Tab::with_pane("pv1", "a.rs", Node::block("pm1".into(), Content::Mod { name: "files".into(), props: json!({"path": "a.rs"}) }));
+        let mut pv = Tab::with_pane("pv1", "a.rs", Node::block("pm1", Content::Mod { name: "files".into(), props: json!({"path": "a.rs"}) }));
         pv.preview = true;
         assert!(m.add_tab("p1", pv));
         assert!(m.tab("pv1").unwrap().is_read_only_preview_eligible());
@@ -1235,7 +1235,7 @@ mod tests {
         assert!(m.tab("pv1").unwrap().preview);
 
         // Dirty mod props make a preview tab ineligible for replacement.
-        let mut dirty_pv = Tab::with_pane("pv2", "d.rs", Node::block("pm3".into(), Content::Mod { name: "editor".into(), props: json!({"dirty": true}) }));
+        let mut dirty_pv = Tab::with_pane("pv2", "d.rs", Node::block("pm3", Content::Mod { name: "editor".into(), props: json!({"dirty": true}) }));
         dirty_pv.preview = true;
         assert!(!dirty_pv.is_read_only_preview_eligible());
 
@@ -1245,19 +1245,19 @@ mod tests {
         assert_eq!(m.replace_preview_mod("p1", "c.rs", "pm4".into(), "files".into(), json!({}), true), None);
 
         // Moving, splitting, or settling a preview tab also pins it.
-        let mut pv_move = Tab::with_pane("pv_m", "m.rs", Node::block("pm_m".into(), Content::Mod { name: "files".into(), props: Value::Null }));
+        let mut pv_move = Tab::with_pane("pv_m", "m.rs", Node::block("pm_m", Content::Mod { name: "files".into(), props: Value::Null }));
         pv_move.preview = true;
         assert!(m.add_tab("p1", pv_move));
         assert!(m.move_tab("pv_m", 1));
         assert!(!m.tab("pv_m").unwrap().preview);
 
-        let mut pv_split = Tab::with_pane("pv_s", "s.rs", Node::block("pm_s".into(), Content::Mod { name: "files".into(), props: Value::Null }));
+        let mut pv_split = Tab::with_pane("pv_s", "s.rs", Node::block("pm_s", Content::Mod { name: "files".into(), props: Value::Null }));
         pv_split.preview = true;
         assert!(m.add_tab("p1", pv_split));
         assert!(m.split("pm_s", Axis::Row, "pm_s2", "t9"));
         assert!(!m.tab("pv_s").unwrap().preview);
 
-        let mut pv_settle = Tab::with_pane("pv_t", "t.rs", Node::block("pm_t".into(), Content::Mod { name: "files".into(), props: Value::Null }));
+        let mut pv_settle = Tab::with_pane("pv_t", "t.rs", Node::block("pm_t", Content::Mod { name: "files".into(), props: Value::Null }));
         pv_settle.preview = true;
         assert!(m.add_tab("p1", pv_settle));
         assert!(m.settle("pv_t", 100));

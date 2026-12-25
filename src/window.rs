@@ -3204,14 +3204,15 @@ impl AppWindow {
             let Some(addr) = node.terminal().filter(|a| !a.is_empty()) else {
                 return false;
             };
-            let finished = self.live.get(addr).is_some_and(|v| v["state"] == "finished")
-                || self.terms.get(&node.id).is_some_and(|t| {
-                    t.view
-                        .read(cx)
-                        .ended
-                        .as_deref()
-                        .is_some_and(|why| matches!(why, "exited" | "killed" | "finished"))
-                });
+            let finished = self.live.get(addr).is_some_and(|v| {
+                v["state"] == "finished" && matches!(v["reason"].as_str(), Some("exited" | "killed"))
+            }) || self.terms.get(&node.id).is_some_and(|t| {
+                t.view
+                    .read(cx)
+                    .ended
+                    .as_deref()
+                    .is_some_and(|why| matches!(why, "exited" | "killed"))
+            });
             if !finished {
                 return false;
             }
@@ -10726,17 +10727,20 @@ export default class Probe extends View { render() { return div().child("probe")
         cx.update(|window, cx| view.update(cx, |this, cx| {
             // Seed tabs in sp1:
             // tb_keep (active target), tb_idle (live idle), tb_unknown (not in live map),
-            // tb_finished (explicitly finished), tb_mod (clean mod), tb_dirty (dirty mod), tb_settled (settled mod).
+            // tb_lost (finished with holder_lost -> must stay protected),
+            // tb_finished (explicitly exited), tb_mod (clean mod), tb_dirty (dirty mod), tb_settled (settled mod).
             this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb_keep", "keep", "p_keep", "t_keep"));
             this.model.add_tab("sp1", crate::model::Tab::new("tb_idle", "idle", "p_idle", "t_idle"));
             this.model.add_tab("sp1", crate::model::Tab::new("tb_unknown", "unk", "p_unk", "t_unk"));
+            this.model.add_tab("sp1", crate::model::Tab::new("tb_lost", "lost", "p_lost", "t_lost"));
             this.model.add_tab("sp1", crate::model::Tab::new("tb_finished", "fin", "p_fin", "t_fin"));
-            this.model.add_tab("sp1", crate::model::Tab::with_pane("tb_mod", "m", crate::layout::Node::block("p_mod".into(), crate::layout::Content::Mod { name: "preview_mod".into(), props: json!({}) })));
-            this.model.add_tab("sp1", crate::model::Tab::with_pane("tb_dirty", "d", crate::layout::Node::block("p_dirty".into(), crate::layout::Content::Mod { name: "preview_mod".into(), props: json!({"dirty": true}) })));
-            let mut settled = crate::model::Tab::with_pane("tb_settled", "s", crate::layout::Node::block("p_set".into(), crate::layout::Content::Mod { name: "preview_mod".into(), props: json!({}) }));
+            this.model.add_tab("sp1", crate::model::Tab::with_pane("tb_mod", "m", crate::layout::Node::block("p_mod", crate::layout::Content::Mod { name: "preview_mod".into(), props: json!({}) })));
+            this.model.add_tab("sp1", crate::model::Tab::with_pane("tb_dirty", "d", crate::layout::Node::block("p_dirty", crate::layout::Content::Mod { name: "preview_mod".into(), props: json!({"dirty": true}) })));
+            let mut settled = crate::model::Tab::with_pane("tb_settled", "s", crate::layout::Node::block("p_set", crate::layout::Content::Mod { name: "preview_mod".into(), props: json!({}) }));
             settled.settled = Some(10);
             this.model.add_tab("sp1", settled);
             this.live.insert("t_idle".into(), json!({"state": "live", "status": {"state": "idle"}}));
+            this.live.insert("t_lost".into(), json!({"state": "finished", "reason": "holder_lost"}));
             this.live.insert("t_finished".into(), json!({"state": "finished", "reason": "exited"}));
             this.sync(window, cx);
 
@@ -10755,13 +10759,13 @@ export default class Probe extends View { render() { return div().child("probe")
             this.run("tab.pin", json!({"id": pv_id}), window, cx);
             assert!(!this.model.tab(&pv_id).unwrap().preview);
 
-            // tab.close_others keeps tb_keep + tb_idle + tb_unknown + tb_dirty + tb_settled;
+            // tab.close_others keeps tb_keep + tb_idle + tb_unknown + tb_lost + tb_dirty + tb_settled;
             // closes tb_finished + tb_mod + pv_id.
             let res = this.run("tab.close_others", json!({"id": "tb_keep"}), window, cx);
             assert_eq!(res["closed"], json!(3));
-            assert_eq!(res["skipped"], json!(4));
+            assert_eq!(res["skipped"], json!(5));
             let remaining: Vec<&str> = this.model.space("sp1").unwrap().tabs.iter().map(|t| t.id.as_str()).collect();
-            assert_eq!(remaining, ["tb_keep", "tb_idle", "tb_unknown", "tb_dirty", "tb_settled"]);
+            assert_eq!(remaining, ["tb_keep", "tb_idle", "tb_unknown", "tb_lost", "tb_dirty", "tb_settled"]);
         }));
     }
 }
