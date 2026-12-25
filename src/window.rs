@@ -5037,29 +5037,12 @@ impl AppWindow {
         if valid_edited.is_empty() {
             return;
         }
-        // A reload keeps the code it replaces: QuickJS frees evaluated modules
-        // only with the whole context. Before the window's VM runs out, start a
-        // new one, which also loads the saved code — but only if every edited
-        // mod passed precheck so a broken edit never wipes healthy live copies.
-        if runtime.memory_share() >= RESTART_MODS_AT
-            && self.copies.values().any(|c| valid_edited.contains(&c.inst.name) && loaded.contains(&c.id))
-        {
-            if !precheck_failed.is_empty() {
-                for name in &valid_edited {
-                    let note = format!("mod '{name}' needs a clean VM restart once the failed mod is fixed");
-                    self.restart_needed.insert(format!("mod:{name}"), note.clone());
-                    self.show_notice_toast("Restart required", &note, "warning", window, cx);
-                }
-                return;
-            }
-            if self.load_recovery.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) && self.copies.values().all(|c| c.error.is_none()) {
-                self.restart_mods(window, cx);
-                return;
-            }
-            if self.recover_mods(&valid_edited, window, cx) {
-                return;
-            }
-        }
+        // Always attempt in-place reload first so a non-OOM runtime/init() error
+        // never triggers a premature VM restart that destroys healthy live copies
+        // (even when memory_share >= RESTART_MODS_AT). Only an actual OOM during
+        // reload triggers a fresh VM swap.
+        let healthy_before = self.copies.values().all(|c| c.error.is_none());
+        let high_memory_before = runtime.memory_share() >= RESTART_MODS_AT;
         let mut exhausted = BTreeSet::new();
         let mut reload_errors: BTreeMap<String, String> = BTreeMap::new();
         for copy in self.copies.values_mut().filter(|c| valid_edited.contains(&c.inst.name) && loaded.contains(&c.id)) {
@@ -5084,7 +5067,20 @@ impl AppWindow {
         }
         let mut recovered = false;
         if !exhausted.is_empty() {
-            recovered = self.recover_mods(&exhausted, window, cx);
+            if !precheck_failed.is_empty() {
+                for name in &exhausted {
+                    let note = format!("mod '{name}' needs a clean VM restart once the failed mod is fixed");
+                    self.restart_needed.insert(format!("mod:{name}"), note);
+                }
+            } else if high_memory_before
+                && healthy_before
+                && self.load_recovery.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+            {
+                // Healthy proactive refresh of a full VM (uncapped when every edited mod is valid).
+                recovered = self.restart_mods(window, cx);
+            } else {
+                recovered = self.recover_mods(&exhausted, window, cx);
+            }
             if !recovered {
                 for name in &exhausted {
                     let note = format!("mod '{name}' ran out of VM memory during reload; restart required");
@@ -8256,10 +8252,9 @@ export default class TestSettings extends Settings {
         }
         let (view, cx) = open_heavy(cx, 200);
         let first = view.update(cx, |this, _| std::rc::Rc::downgrade(this.runtime.as_ref().unwrap()));
-        // Force cooldown so files_changed takes the per-copy reload_now path while near limit.
-        view.update(cx, |this, _| {
-            this.load_recovery = Some(std::time::Instant::now());
-        });
+        // Even with NO cooldown active while memory_share >= RESTART_MODS_AT, a
+        // runtime init() error must keep the previous live copy without restarting.
+        assert!(view.update(cx, |this, _| this.runtime.as_ref().unwrap().memory_share()) >= super::RESTART_MODS_AT);
         let dir = crate::mods::app_dir().join("mods/heavy");
         std::fs::write(
             dir.join("main.js"),

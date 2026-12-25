@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 /// A terminal palette, as herdr-app shipped them.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Palette {
     background: u32,
     foreground: u32,
@@ -1420,7 +1420,12 @@ mod tests {
         let good_bg = super::theme().get("background").cloned();
         assert_eq!(good_bg.as_deref(), Some("#ffffff"));
 
-        let missing = Settings { theme: "no-such-theme-h1-test".into(), ..Settings::default() };
+        let missing = Settings {
+            theme: "no-such-theme-h1-test".into(),
+            theme_light: "no-such-theme-h1-test".into(),
+            theme_dark: "no-such-theme-h1-test".into(),
+            ..Settings::default()
+        };
         assert!(!missing.problems().is_empty());
         let _ = super::set(missing);
         assert_eq!(

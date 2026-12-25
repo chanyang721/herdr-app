@@ -1683,48 +1683,20 @@ impl ShellRuntime {
         scratch.set_max_stack_size(1024 * 1024);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         scratch.set_interrupt_handler(Some(Box::new(move || std::time::Instant::now() >= deadline)));
-        let context = JsContext::full(&scratch).map_err(js_setup_error)?;
-
         let entry_path = root.join(entry).canonicalize()
             .with_context(|| format!("reading module {}", root.join(entry).display()))?;
-        let mut queue = VecDeque::from([entry_path.clone()]);
-        let mut visited = HashSet::from([entry_path]);
-        const MAX_PRECHECK_FILES: usize = 64;
-
-        while let Some(file) = queue.pop_front() {
-            let source = read_module_source(&file)?;
-            let name = file.to_string_lossy().into_owned();
-            context.with(|ctx| -> Result<()> {
-                // Declare-only compiles ES module syntax without evaluating top-level code or init().
-                Module::declare(ctx.clone(), name.as_str(), source.as_str())
-                    .map(|_| ())
-                    .map_err(|error| anyhow!(CodeError::capture(&ctx, error)))
-            })?;
-
-            if visited.len() >= MAX_PRECHECK_FILES {
-                continue;
-            }
-            let base_dir = file.parent().unwrap_or(&root);
-            for spec in static_relative_imports(&source) {
-                let joined = base_dir.join(&spec);
-                let resolved = [joined.clone(), joined.with_extension("js")]
-                    .into_iter()
-                    .find(|candidate| candidate.is_file())
-                    .and_then(|candidate| candidate.canonicalize().ok());
-                let Some(target) = resolved else {
-                    anyhow::bail!("cannot resolve module `{spec}` from `{}`", file.display());
-                };
-                if !target.starts_with(&root) {
-                    anyhow::bail!(
-                        "module `{spec}` resolves outside the application directory `{}`",
-                        root.display()
-                    );
-                }
-                if visited.len() < MAX_PRECHECK_FILES && visited.insert(target.clone()) {
-                    queue.push_back(target);
-                }
-            }
-        }
+        scratch.set_loader(PrecheckResolver { root: root.clone() }, PrecheckLoader);
+        let context = JsContext::full(&scratch).map_err(js_setup_error)?;
+        let source = read_module_source(&entry_path)?;
+        let name = entry_path.to_string_lossy().into_owned();
+        context.with(|ctx| -> Result<()> {
+            // Declare-only uses QuickJS's own parser + PrecheckResolver/Loader:
+            // compiles entry and all reachable local ES imports without ever
+            // calling .eval(), running top-level code, or calling init().
+            Module::declare(ctx.clone(), name.as_str(), source.as_str())
+                .map(|_| ())
+                .map_err(|error| anyhow!(CodeError::capture(&ctx, error)))
+        })?;
         Ok(())
     }
 
@@ -10788,64 +10760,62 @@ fn format_exception_location(exception: &Exception<'_>) -> Option<String> {
     }
 }
 
-/// Extracts static relative `./` or `../` ES module specifiers while skipping
-/// line/block comments so pre-validation catches broken local imports without
-/// executing module code.
-fn static_relative_imports(source: &str) -> Vec<String> {
-    let bytes = source.as_bytes();
-    let mut cleaned = String::with_capacity(source.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
+struct PrecheckResolver {
+    root: std::path::PathBuf,
+}
+
+impl Resolver for PrecheckResolver {
+    fn resolve<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> JsResult<String> {
+        if !name.starts_with("./") && !name.starts_with("../") {
+            return Ok(format!("__precheck_stub__:{name}"));
         }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    cleaned.push('\n');
-                }
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        let ch = source[i..].chars().next().unwrap();
-        cleaned.push(ch);
-        i += ch.len_utf8();
-    }
-    let mut out = Vec::new();
-    for line in cleaned.lines() {
-        let trimmed = line.trim_start();
-        if !(trimmed.starts_with("import ") || trimmed.starts_with("import{")
-            || trimmed.starts_with("import\"") || trimmed.starts_with("import'")
-            || trimmed.starts_with("export "))
-        {
-            continue;
-        }
-        let tail = if let Some((_, after_from)) = trimmed.split_once(" from ") {
-            after_from.trim_start()
-        } else if let Some(after_import) = trimmed.strip_prefix("import") {
-            let t = after_import.trim_start();
-            if t.starts_with('"') || t.starts_with('\'') { t } else { continue }
-        } else {
-            continue;
+        let base_dir = Path::new(base).parent().unwrap_or(&self.root);
+        let joined = base_dir.join(name);
+        let resolved = [joined.clone(), joined.with_extension("js")]
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+            .and_then(|candidate| candidate.canonicalize().ok());
+        let Some(target) = resolved else {
+            return Err(Exception::throw_message(
+                ctx,
+                &format!("cannot resolve module `{name}` from `{base}`"),
+            ));
         };
-        let Some(quote) = tail.chars().next().filter(|&c| c == '"' || c == '\'') else {
-            continue;
-        };
-        if let Some(end) = tail[1..].find(quote) {
-            let spec = &tail[1..1 + end];
-            if spec.starts_with("./") || spec.starts_with("../") {
-                out.push(spec.to_owned());
-            }
+        if !target.starts_with(&self.root) {
+            return Err(Exception::throw_message(
+                ctx,
+                &format!(
+                    "module `{name}` resolves outside the application directory `{}`",
+                    self.root.display()
+                ),
+            ));
         }
+        Ok(target.to_string_lossy().into_owned())
     }
-    out
+}
+
+struct PrecheckLoader;
+
+impl Loader for PrecheckLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> JsResult<Module<'js, Declared>> {
+        if name.starts_with("__precheck_stub__:") {
+            return Module::declare(ctx.clone(), name, "");
+        }
+        let source = read_module_source(Path::new(name))
+            .map_err(|error| Exception::throw_message(ctx, &error.to_string()))?;
+        Module::declare(ctx.clone(), name, source)
+    }
 }
 
 fn describe_exception(value: &Value<'_>) -> String {
@@ -12351,11 +12321,12 @@ mod reserved_element_method_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        // Valid module whose top-level code would throw if evaluated: precheck must NOT eval or run init().
+        // Valid module importing both host builtins and local helpers whose top-level code
+        // would throw if evaluated: precheck must NOT eval or run init().
         std::fs::write(root.join("helper.js"), "export const x = 1;\n").unwrap();
         std::fs::write(
             root.join("main.js"),
-            "import { x } from './helper.js';\nthrow new Error('top-level must not execute during precheck');\nexport default class { init() { throw new Error('init must not execute'); } render() { return x; } }\n",
+            "import { View } from 'gpui-kit';\nimport { x } from './helper.js';\nthrow new Error('top-level must not execute during precheck');\nexport default class extends View { init() { throw new Error('init must not execute'); } render() { return x; } }\n",
         ).unwrap();
         super::ShellRuntime::precheck_app(&root, "main.js").expect("valid syntax must pass without eval");
 
@@ -12369,6 +12340,13 @@ mod reserved_element_method_tests {
         std::fs::write(root.join("main.js"), "import './missing.js';\nexport default class {}\n").unwrap();
         let err = super::ShellRuntime::precheck_app(&root, "main.js").unwrap_err().to_string();
         assert!(err.contains("./missing.js"), "expected missing import in `{err}`");
+
+        // Template literal containing `import './missing.js'` must NOT be treated as a real import.
+        std::fs::write(
+            root.join("main.js"),
+            "const sample = `\nimport './missing.js';\n`;\nexport default class { render() { return sample; } }\n",
+        ).unwrap();
+        super::ShellRuntime::precheck_app(&root, "main.js").expect("template literal text is not an import");
 
         // Broken mod.json must report mod.json:line:col.
         std::fs::write(root.join("main.js"), "export default class {}\n").unwrap();
