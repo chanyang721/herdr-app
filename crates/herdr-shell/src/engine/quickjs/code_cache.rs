@@ -9,7 +9,7 @@ pub(super) struct EvaluatedCode {
 }
 
 pub(super) struct CachedCode {
-    pub(super) result: std::result::Result<EvaluatedCode, String>,
+    pub(super) result: std::result::Result<EvaluatedCode, (String, bool)>,
     pub(super) sources: Rc<SourceFiles>,
 }
 

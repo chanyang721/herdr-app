@@ -361,12 +361,10 @@ const SWAP: &str = "#swap";
 /// new VM instead of reloading into the old one (`files_changed`).
 const RESTART_MODS_AT: f64 = 0.75;
 
-/// QuickJS reports allocation failures both as exceptions and as host errors.
+/// QuickJS reports allocation failures as typed OOM `CodeError`s or host allocation errors,
+/// never arbitrary user exceptions whose message happens to contain "out of memory".
 fn out_of_memory(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        let message = cause.to_string();
-        message.contains("out of memory") || message.contains("Allocation failed while creating object")
-    })
+    ShellRuntime::is_out_of_memory(error)
 }
 
 struct Copy {
@@ -5066,8 +5064,9 @@ impl AppWindow {
             copy.error = error;
         }
         let mut recovered = false;
+        let has_non_oom_error = reload_errors.keys().any(|name| !exhausted.contains(name));
         if !exhausted.is_empty() {
-            if !precheck_failed.is_empty() {
+            if !precheck_failed.is_empty() || has_non_oom_error {
                 for name in &exhausted {
                     let note = format!("mod '{name}' needs a clean VM restart once the failed mod is fixed");
                     self.restart_needed.insert(format!("mod:{name}"), note);
@@ -8258,7 +8257,7 @@ export default class TestSettings extends Settings {
         let dir = crate::mods::app_dir().join("mods/heavy");
         std::fs::write(
             dir.join("main.js"),
-            "import { View } from 'gpui-kit';\nexport default class extends View { init() { throw new Error('boom-h1'); } render() { return null; } }\n",
+            "import { View } from 'gpui-kit';\nexport default class extends View { init() { throw new Error('not out of memory'); } render() { return null; } }\n",
         ).unwrap();
         cx.update(|window, cx| view.update(cx, |this, cx| {
             this.files_changed(vec!["mods/heavy/main.js".into()], window, cx);

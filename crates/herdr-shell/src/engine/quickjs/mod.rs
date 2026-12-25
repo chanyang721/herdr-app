@@ -1659,6 +1659,23 @@ impl ShellRuntime {
         })
     }
 
+    /// Returns true only for genuine QuickJS/host allocation failures, never
+    /// for user JavaScript exceptions whose text happens to mention "out of memory".
+    pub fn is_out_of_memory(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            if let Some(code) = cause.downcast_ref::<CodeError>() {
+                return code.out_of_memory;
+            }
+            if let Some(js) = cause.downcast_ref::<JsError>() {
+                return matches!(js, JsError::Allocation);
+            }
+            let message = cause.to_string();
+            message == "out of memory"
+                || message.starts_with("out of memory\n")
+                || message.contains("Allocation failed while creating object")
+        })
+    }
+
     /// Pre-validates an application's manifest and JavaScript module syntax
     /// (entry + static relative imports inside the app root) in an isolated
     /// scratch QuickJS runtime without evaluating top-level code or calling
@@ -2420,13 +2437,14 @@ impl ShellRuntime {
                         class: view_type.value, lease, _application: code_application.clone(),
                     })
                 });
+                let is_oom = result.as_ref().err().is_some_and(Self::is_out_of_memory);
                 let cacheable = !sources.transient_failure.get() && result.as_ref().err()
                     .is_none_or(|error| error.downcast_ref::<CodeError>().is_some_and(|error| error.cacheable));
                 if result.is_err() {
                     self.release_application_generation_without_context(&code_application);
                 }
                 let code = Rc::new(code_cache::CachedCode {
-                    result: result.map_err(|error| format!("{error:#}")), sources,
+                    result: result.map_err(|error| (format!("{error:#}"), is_oom)), sources,
                 });
                 if cacheable {
                     self.code_cache.borrow_mut().entry(fingerprint).or_default().push(code.clone());
@@ -2440,9 +2458,13 @@ impl ShellRuntime {
                 module_lease: Some(code.lease.clone()),
                 application: Some(application),
             }),
-            Err(message) => {
+            Err((message, is_oom)) => {
                 self.release_application_generation_without_context(&application);
-                Err(anyhow!(message.clone()))
+                Err(CodeError {
+                    message: message.clone(),
+                    cacheable: !*is_oom,
+                    out_of_memory: *is_oom,
+                }.into())
             }
         }
     }
@@ -5826,6 +5848,7 @@ fn read_module_source(path: &Path) -> Result<String> {
     };
     read().map_err(|error| CodeError {
         cacheable: !error.downcast_ref::<std::io::Error>().is_some_and(transient_source_io),
+        out_of_memory: false,
         message: format!("{error:#}"),
     }.into())
 }
@@ -10705,6 +10728,7 @@ fn upgrade(runtime: &Weak<ShellRuntime>, ctx: &Ctx<'_>) -> JsResult<Rc<ShellRunt
 struct CodeError {
     message: String,
     cacheable: bool,
+    out_of_memory: bool,
 }
 
 impl std::fmt::Display for CodeError {
@@ -10720,6 +10744,7 @@ impl CodeError {
         if !matches!(error, JsError::Exception) {
             return Self {
                 cacheable: matches!(error, JsError::Resolving { .. } | JsError::DuplicateExports | JsError::InvalidExport),
+                out_of_memory: matches!(error, JsError::Allocation),
                 message: error.to_string(),
             };
         }
@@ -10732,7 +10757,7 @@ impl CodeError {
                 && error.as_object().get::<_, String>("name").is_ok_and(|name| name == "InternalError")
         });
         let cacheable = !value.is_null() && !interrupted && !out_of_memory;
-        Self { message: describe_exception(&value), cacheable }
+        Self { message: describe_exception(&value), cacheable, out_of_memory }
     }
 }
 
@@ -12353,6 +12378,21 @@ mod reserved_element_method_tests {
         std::fs::write(root.join("mod.json"), "{\n  \"place\": \n}").unwrap();
         let err = super::ShellRuntime::precheck_app(&root, "main.js").unwrap_err().to_string();
         assert!(err.contains("mod.json:3:"), "expected mod.json:line:col in `{err}`");
+
+        // User Error("not out of memory") must NOT be misclassified as OOM; real QuickJS OOM must be true.
+        let rt = rquickjs::Runtime::new().unwrap();
+        rt.set_memory_limit(1024 * 1024);
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let user_err: anyhow::Error = ctx.with(|c| {
+            let e = c.eval::<(), _>("throw new Error('not out of memory');").unwrap_err();
+            super::CodeError::capture(&c, e).into()
+        });
+        assert!(!super::ShellRuntime::is_out_of_memory(&user_err), "user Error('not out of memory') is not OOM");
+        let real_oom: anyhow::Error = ctx.with(|c| {
+            let e = c.eval::<(), _>("new Uint8Array(4 * 1024 * 1024);").unwrap_err();
+            super::CodeError::capture(&c, e).into()
+        });
+        assert!(super::ShellRuntime::is_out_of_memory(&real_oom), "genuine QuickJS allocation failure must be OOM: {real_oom:#}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
