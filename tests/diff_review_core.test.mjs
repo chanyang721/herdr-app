@@ -79,3 +79,14 @@ test("formatBatchCommentsWithMeta reports exact includedIds when capped by maxCh
   assert.ok(res.text.includes("a.py:1"));
   assert.ok(!res.text.includes("b.py:2"));
 });
+
+test("formatBatchCommentsWithMeta truncates an oversize first comment instead of stalling the queue", () => {
+  const items = [
+    { id: 1, path: "한글/파일.py", line: 12, snippet: "do_work()", body: "x".repeat(500) },
+    { id: 2, path: "b.py", line: 3, snippet: "ok()", body: "short" },
+  ];
+  const res = formatBatchCommentsWithMeta(items, { maxChars: 120 });
+  assert.equal(res.includedIds.includes(1), true);
+  assert.ok(res.text.length <= 120);
+  assert.ok(res.text.includes("한글/파일.py:12"));
+});

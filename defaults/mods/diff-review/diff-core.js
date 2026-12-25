@@ -159,8 +159,27 @@ export function formatBatchCommentsWithMeta(comments, { maxChars = 6000 } = {}) 
     }
     const rawSnippet = String(item?.snippet ?? "").replace(/[`\r\n]/g, " ").trim().slice(0, 80);
     const snippetPart = rawSnippet.length >= 3 ? ` \`${rawSnippet}\`` : "";
-    const row = `- ${path}:${line}${snippetPart} — ${body}`;
-    if (used + row.length + 1 > maxChars) break;
+    const prefix = `- ${path}:${line}${snippetPart} — `;
+    let row = `${prefix}${body}`;
+    if (used + row.length + 1 > maxChars) {
+      // Never stall the queue on a single comment that alone exceeds maxChars: trim its body
+      // (dropping the optional snippet if needed) so at least one item always makes progress,
+      // and continue checking later comments that fit.
+      if (includedIds.length === 0) {
+        let basePrefix = prefix;
+        if (used + basePrefix.length + 4 > maxChars) {
+          basePrefix = `- ${path}:${line} — `;
+        }
+        const avail = maxChars - used - 1 - basePrefix.length;
+        if (avail >= 2) {
+          row = `${basePrefix}${body.slice(0, avail - 1)}…`;
+        } else {
+          continue;
+        }
+      } else {
+        continue;
+      }
+    }
     lines.push(row);
     includedIds.push(item.id ?? idx);
     used += row.length + 1;

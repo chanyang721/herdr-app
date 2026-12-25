@@ -7,7 +7,7 @@ import { v_flex, h_flex, InputState, Input, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, hc, checking, theme, settings } from "herdr";
 import { parseUnifiedDiff, buildSplitRows, formatBatchCommentsWithMeta } from "./diff-core.js";
 
-const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-c", "core.quotePath=false"];
 
 function activeLocation() {
   const space = spaces().find(s => s.active);
