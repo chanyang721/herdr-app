@@ -22,6 +22,9 @@ pub struct Tab {
     /// Put away (ms since the epoch): out of the lists, still running. Comes
     /// back when it's shown or one of its agents needs the person.
     pub settled: Option<u64>,
+    /// Transient read-only preview tab: replaced in place by the next preview
+    /// until pinned (`tab.pin`), renamed, moved, split, or settled.
+    pub preview: bool,
     /// Fields of its document entry this build doesn't read (a newer build's),
     /// written back as they were.
     pub rest: serde_json::Map<String, serde_json::Value>,
@@ -121,8 +124,19 @@ impl Tab {
             root: Node::container(id, Axis::Row, vec![pane]),
             zoomed: None,
             settled: None,
+            preview: false,
             rest: Default::default(),
         }
+    }
+
+    /// True when this tab is an unsettled, single-pane, clean read-only mod preview
+    /// that can safely be replaced in place by another preview.
+    pub fn is_read_only_preview_eligible(&self) -> bool {
+        self.preview
+            && self.settled.is_none()
+            && self.root.terminals().is_empty()
+            && self.root.panes().len() == 1
+            && !has_dirty_mod(&self.root)
     }
 
     /// Focuses a pane and remembers the one it leaves. A zoomed tab shows the
@@ -201,10 +215,49 @@ impl Model {
     /// finds the space of a pane or container, and those have no place in `tabs`.
     pub fn move_tab(&mut self, id: &str, index: usize) -> bool {
         let Some((p, from)) = self.spaces.iter_mut().find_map(|p| p.tabs.iter().position(|c| c.id == id).map(|from| (p, from))) else { return false };
-        let tab = p.tabs.remove(from);
+        let mut tab = p.tabs.remove(from);
+        tab.preview = false;
         let to = index.saturating_sub(1).min(p.tabs.len());
         p.tabs.insert(to, tab);
         true
+    }
+
+    /// Pins a preview tab so subsequent previews will not replace it.
+    pub fn pin_tab(&mut self, id: &str) -> bool {
+        let Some(tab) = self.tab_mut(id) else { return false };
+        tab.preview = false;
+        true
+    }
+
+    /// Replaces the first replaceable read-only preview tab in `space` with a fresh
+    /// mod pane, keeping `preview = true`. Returns `(tab_id, new_pane_id)` if replaced.
+    pub fn replace_preview_mod(
+        &mut self,
+        space: &str,
+        name: &str,
+        new_pane_id: String,
+        mod_name: String,
+        props: Value,
+        select: bool,
+    ) -> Option<(String, String)> {
+        let p = self.space_mut(space)?;
+        let tab = p.tabs.iter_mut().find(|c| c.is_read_only_preview_eligible())?;
+        let tab_id = tab.id.clone();
+        tab.name = name.to_owned();
+        tab.root = Node::container(
+            &tab_id,
+            Axis::Row,
+            vec![Node::block(new_pane_id.clone(), Content::Mod { name: mod_name, props })],
+        );
+        tab.focused = Some(new_pane_id.clone());
+        tab.before.clear();
+        tab.zoomed = None;
+        tab.preview = true;
+        if select {
+            p.active = Some(tab_id.clone());
+            self.active = Some(space.to_owned());
+        }
+        Some((tab_id, new_pane_id))
     }
 
     /// Moves a tab `by` places, skipping settled tabs as `tab.next` does, wrapping at
@@ -350,6 +403,7 @@ impl Model {
         if !c.root.split(target, axis, block, container) {
             return false;
         }
+        c.preview = false;
         if focus {
             c.zoomed = None;
             c.focus(&new_pane);
@@ -483,6 +537,7 @@ impl Model {
     pub fn settle(&mut self, ctx: &str, now: u64) -> bool {
         let Some(c) = self.tab_mut(ctx) else { return false };
         c.settled = Some(now);
+        c.preview = false;
         let Some(p) = self.spaces.iter_mut().find(|p| p.tab(ctx).is_some()) else { return true };
         if p.active_tab().is_some_and(|c| c.id == ctx) {
             let i = p.tabs.iter().position(|c| c.id == ctx).unwrap_or(0);
@@ -666,6 +721,16 @@ pub fn addresses(node: &Node) -> Vec<String> {
     node.terminals().iter().filter_map(|n| n.terminal().map(str::to_owned)).collect()
 }
 
+/// True when any mod pane inside `node` declares unsaved/dirty state (`props.dirty == true`).
+pub fn has_dirty_mod(node: &Node) -> bool {
+    node.panes().iter().any(|n| match &n.kind {
+        crate::layout::Kind::Block { content: Content::Mod { props, .. } } => {
+            props.get("dirty").and_then(Value::as_bool) == Some(true)
+        }
+        _ => false,
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FolderInfo {
     /// The checkout's top folder (a worktree's own), else the folder itself.
@@ -693,6 +758,7 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
                 "zoomed": c.zoomed.is_some(),
                 "settled": c.settled.is_some(),
                 "settled_at": c.settled,
+                "preview": c.preview,
                 "changed_at": m.changed_at(c),
                 "working_since": m.working_since(c),
             })
@@ -1150,5 +1216,51 @@ mod tests {
         assert_eq!(m.active.as_deref(), Some("p1"));
         assert_eq!(m.focused_pane().as_deref(), Some("x1"));
         assert_eq!(m.active_tab().map(|c| addresses(c.shown())).unwrap_or_default(), ["t1"]);
+    }
+
+    #[test]
+    fn preview_tabs_replace_in_place_and_pin_on_pin_move_split_settle_or_dirty() {
+        let mut m = model_with_one();
+        // Create a read-only preview mod tab.
+        let mut pv = Tab::with_pane("pv1", "a.rs", Node::block("pm1".into(), Content::Mod { name: "files".into(), props: json!({"path": "a.rs"}) }));
+        pv.preview = true;
+        assert!(m.add_tab("p1", pv));
+        assert!(m.tab("pv1").unwrap().is_read_only_preview_eligible());
+
+        // Second preview replaces pv1 in place instead of adding a new tab.
+        let replaced = m.replace_preview_mod("p1", "b.rs", "pm2".into(), "files".into(), json!({"path": "b.rs"}), true);
+        assert_eq!(replaced, Some(("pv1".into(), "pm2".into())));
+        assert_eq!(m.space("p1").unwrap().tabs.len(), 2);
+        assert_eq!(m.tab("pv1").unwrap().name, "b.rs");
+        assert!(m.tab("pv1").unwrap().preview);
+
+        // Dirty mod props make a preview tab ineligible for replacement.
+        let mut dirty_pv = Tab::with_pane("pv2", "d.rs", Node::block("pm3".into(), Content::Mod { name: "editor".into(), props: json!({"dirty": true}) }));
+        dirty_pv.preview = true;
+        assert!(!dirty_pv.is_read_only_preview_eligible());
+
+        // Pinning prevents further replacement.
+        assert!(m.pin_tab("pv1"));
+        assert!(!m.tab("pv1").unwrap().preview);
+        assert_eq!(m.replace_preview_mod("p1", "c.rs", "pm4".into(), "files".into(), json!({}), true), None);
+
+        // Moving, splitting, or settling a preview tab also pins it.
+        let mut pv_move = Tab::with_pane("pv_m", "m.rs", Node::block("pm_m".into(), Content::Mod { name: "files".into(), props: Value::Null }));
+        pv_move.preview = true;
+        assert!(m.add_tab("p1", pv_move));
+        assert!(m.move_tab("pv_m", 1));
+        assert!(!m.tab("pv_m").unwrap().preview);
+
+        let mut pv_split = Tab::with_pane("pv_s", "s.rs", Node::block("pm_s".into(), Content::Mod { name: "files".into(), props: Value::Null }));
+        pv_split.preview = true;
+        assert!(m.add_tab("p1", pv_split));
+        assert!(m.split("pm_s", Axis::Row, "pm_s2", "t9"));
+        assert!(!m.tab("pv_s").unwrap().preview);
+
+        let mut pv_settle = Tab::with_pane("pv_t", "t.rs", Node::block("pm_t".into(), Content::Mod { name: "files".into(), props: Value::Null }));
+        pv_settle.preview = true;
+        assert!(m.add_tab("p1", pv_settle));
+        assert!(m.settle("pv_t", 100));
+        assert!(!m.tab("pv_t").unwrap().preview);
     }
 }

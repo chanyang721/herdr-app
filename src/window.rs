@@ -3166,7 +3166,8 @@ impl AppWindow {
     }
 
     /// A tab whose only pane is a mod (a file, a board), shown at once unless focus is false.
-    fn new_mod_tab(&mut self, space: Option<String>, name: &str, m: String, props: Value, focus: bool) -> Result<Value, String> {
+    /// When `preview` is true, reuses the space's existing read-only preview tab in place.
+    fn new_mod_tab(&mut self, space: Option<String>, name: &str, m: String, props: Value, focus: bool, preview: bool) -> Result<Value, String> {
         let space = space.or_else(|| self.model.active_space().map(|p| p.id.clone())).ok_or("no space yet: make one first (space.new)")?;
         if self.model.space(&space).is_none() {
             return Err(format!("no space {space:?}"));
@@ -3174,11 +3175,48 @@ impl AppWindow {
         if self.view_mod(&m).is_none() {
             return Err(format!("no mod {m:?} in mods/"));
         }
+        if preview && props.get("dirty").and_then(Value::as_bool) == Some(true) {
+            return Err("preview tabs must be read-only (dirty: true is not allowed)".into());
+        }
         let machine = self.machine_of(&space);
         self.require_document(machine.as_deref())?;
-        let (ctx, pane) = (self.model.fresh_id_on("tb", machine.as_deref()), self.model.fresh_id_on("p", machine.as_deref()));
-        self.add_new_tab(&space, Tab::with_pane(&ctx, name.trim(), Node::block(pane.clone(), Content::Mod { name: m, props })), focus);
-        Ok(json!({ "space": space, "tab": ctx, "pane": pane }))
+        let pane = self.model.fresh_id_on("p", machine.as_deref());
+        if preview
+            && let Some((ctx, new_pane)) = self.model.replace_preview_mod(&space, name.trim(), pane.clone(), m.clone(), props.clone(), focus)
+        {
+            return Ok(json!({ "space": space, "tab": ctx, "pane": new_pane, "preview": true, "replaced": true }));
+        }
+        let ctx = self.model.fresh_id_on("tb", machine.as_deref());
+        let mut tab = Tab::with_pane(&ctx, name.trim(), Node::block(pane.clone(), Content::Mod { name: m, props }));
+        tab.preview = preview;
+        self.add_new_tab(&space, tab, focus);
+        Ok(json!({ "space": space, "tab": ctx, "pane": pane, "preview": preview }))
+    }
+
+    /// True only when a tab can be safely closed by a batch command (`tab.close_others` / `tab.close_right`).
+    /// Protects settled tabs, unsaved/dirty mod tabs, and any terminal not explicitly known finished
+    /// (including `idle`, `working`, `blocked`, `done`, `error`, or unknown state).
+    fn tab_is_batch_closeable(&self, tab: &Tab, cx: &App) -> bool {
+        if tab.settled.is_some() || model::has_dirty_mod(&tab.root) {
+            return false;
+        }
+        for node in tab.root.terminals() {
+            let Some(addr) = node.terminal().filter(|a| !a.is_empty()) else {
+                return false;
+            };
+            let finished = self.live.get(addr).is_some_and(|v| v["state"] == "finished")
+                || self.terms.get(&node.id).is_some_and(|t| {
+                    t.view
+                        .read(cx)
+                        .ended
+                        .as_deref()
+                        .is_some_and(|why| matches!(why, "exited" | "killed" | "finished"))
+                });
+            if !finished {
+                return false;
+            }
+        }
+        true
     }
 
     fn split_machine(&self, address: Option<&str>, space: &str) -> Option<String> {
@@ -3545,7 +3583,7 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
+        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.pin" | "tab.close_others" | "tab.close_right" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
@@ -3597,6 +3635,11 @@ impl AppWindow {
                 self.prepare_space(title, folder, Self::arg(args, "tab"), argv, task, machine, focus, window)
             }
             "tab.new" if Self::arg(args, "mod").is_none() => {
+                if match args.get("preview") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+                    Some(Value::Bool(true)) => return Err("preview tabs are only supported for read-only mod panes".into()),
+                    Some(_) => return Err("tab.new preview is true or false".into()),
+                } { unreachable!() }
                 let (title, folder, argv, task) = tab_args();
                 let focus = Self::focus(args).ok_or("tab.new focus is true or false")?;
                 // A person's new tab with no space open starts one.
@@ -3713,10 +3756,47 @@ impl AppWindow {
             // ---- tabs
             "tab.new" => {
                 let Some(focus) = Self::focus(a) else { return self.fail("tab.new focus is true or false") };
+                let preview = match a.get("preview") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return self.fail("tab.new preview is true or false"),
+                };
                 let name = Self::arg(a, "name").unwrap_or_default();
                 let Some(m) = Self::owned(a, "mod") else { return };
-                let r = self.new_mod_tab(Self::owned(a, "space"), name, m, a.get("props").cloned().unwrap_or(Value::Null), focus);
+                let r = self.new_mod_tab(Self::owned(a, "space"), name, m, a.get("props").cloned().unwrap_or(Value::Null), focus, preview);
                 self.answer(r);
+            }
+            "tab.pin" => {
+                let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to pin") };
+                if !self.model.pin_tab(&id) {
+                    return self.fail(format!("no tab {id:?}"));
+                }
+            }
+            "tab.close_others" | "tab.close_right" => {
+                let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
+                let Some(p) = self.model.space_of(&id) else { return self.fail(format!("no tab {id:?}")) };
+                let Some(pos) = p.tabs.iter().position(|c| c.id == id) else { return self.fail(format!("no tab {id:?}")) };
+                let candidates: Vec<(String, bool)> = p
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| if name == "tab.close_right" { *i > pos } else { *i != pos })
+                    .map(|(_, c)| (c.id.clone(), self.tab_is_batch_closeable(c, cx)))
+                    .collect();
+                let mut closed = 0usize;
+                let mut skipped = 0usize;
+                let mut addrs = Vec::new();
+                for (cid, closeable) in candidates {
+                    if !closeable {
+                        skipped += 1;
+                        continue;
+                    }
+                    let (tab_addrs, _) = self.model.remove_tab(&cid);
+                    addrs.extend(tab_addrs);
+                    closed += 1;
+                }
+                self.close_terminals(addrs, cx);
+                self.reply = Some(json!({ "ok": true, "closed": closed, "skipped": skipped }));
             }
             "tab.close" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to close") };
@@ -3735,6 +3815,7 @@ impl AppWindow {
                 let Some(name) = Self::arg(a, "name") else { return self.fail("tab.rename needs name (empty: its number)") };
                 let Some(c) = self.model.tab_mut(&id) else { return self.fail(format!("no tab {id:?}")) };
                 c.name = name.trim().to_owned();
+                c.preview = false;
             }
             "tab.move" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
@@ -4827,7 +4908,7 @@ impl AppWindow {
                     .iter()
                     .map(|c| {
                         let terms: Vec<Value> = c.root.terminals().iter().filter_map(|n| Some(terminal(&n.id, n.terminal()?))).collect();
-                        json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms })
+                        json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "preview": c.preview, "terminals": terms })
                     })
                     .collect();
                 json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
@@ -10626,5 +10707,61 @@ export default class Probe extends View { render() { return div().child("probe")
             "popup lost its left margin: left = {:?}",
             bounds.left(),
         );
+    }
+
+    #[test]
+    fn preview_and_batch_close_protect_live_unknown_settled_and_dirty_tabs() {
+        in_own_process("preview_and_batch_close_protection");
+    }
+
+    #[gpui::test]
+    fn preview_and_batch_close_protection(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("preview_and_batch_close_protection") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "preview_mod", "export default class V { render() { return null; } }", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            // Seed tabs in sp1:
+            // tb_keep (active target), tb_idle (live idle), tb_unknown (not in live map),
+            // tb_finished (explicitly finished), tb_mod (clean mod), tb_dirty (dirty mod), tb_settled (settled mod).
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb_keep", "keep", "p_keep", "t_keep"));
+            this.model.add_tab("sp1", crate::model::Tab::new("tb_idle", "idle", "p_idle", "t_idle"));
+            this.model.add_tab("sp1", crate::model::Tab::new("tb_unknown", "unk", "p_unk", "t_unk"));
+            this.model.add_tab("sp1", crate::model::Tab::new("tb_finished", "fin", "p_fin", "t_fin"));
+            this.model.add_tab("sp1", crate::model::Tab::with_pane("tb_mod", "m", crate::layout::Node::block("p_mod".into(), crate::layout::Content::Mod { name: "preview_mod".into(), props: json!({}) })));
+            this.model.add_tab("sp1", crate::model::Tab::with_pane("tb_dirty", "d", crate::layout::Node::block("p_dirty".into(), crate::layout::Content::Mod { name: "preview_mod".into(), props: json!({"dirty": true}) })));
+            let mut settled = crate::model::Tab::with_pane("tb_settled", "s", crate::layout::Node::block("p_set".into(), crate::layout::Content::Mod { name: "preview_mod".into(), props: json!({}) }));
+            settled.settled = Some(10);
+            this.model.add_tab("sp1", settled);
+            this.live.insert("t_idle".into(), json!({"state": "live", "status": {"state": "idle"}}));
+            this.live.insert("t_finished".into(), json!({"state": "finished", "reason": "exited"}));
+            this.sync(window, cx);
+
+            // Terminal preview must be refused; dirty mod preview must be refused.
+            let err_term = this.run("tab.new", json!({"space": "sp1", "preview": true}), window, cx);
+            assert!(err_term.get("error").is_some(), "expected terminal preview error: {err_term}");
+            let err_dirty = this.run("tab.new", json!({"space": "sp1", "mod": "preview_mod", "preview": true, "props": {"dirty": true}}), window, cx);
+            assert!(err_dirty.get("error").is_some(), "expected dirty preview error: {err_dirty}");
+
+            // Read-only mod preview creates once, then replaces in place, then pins on tab.pin.
+            let p1 = this.run("tab.new", json!({"space": "sp1", "name": "a.rs", "mod": "preview_mod", "preview": true}), window, cx);
+            let pv_id = p1["tab"].as_str().unwrap().to_owned();
+            let p2 = this.run("tab.new", json!({"space": "sp1", "name": "b.rs", "mod": "preview_mod", "preview": true}), window, cx);
+            assert_eq!(p2["tab"].as_str(), Some(pv_id.as_str()));
+            assert_eq!(p2["replaced"], json!(true));
+            this.run("tab.pin", json!({"id": pv_id}), window, cx);
+            assert!(!this.model.tab(&pv_id).unwrap().preview);
+
+            // tab.close_others keeps tb_keep + tb_idle + tb_unknown + tb_dirty + tb_settled;
+            // closes tb_finished + tb_mod + pv_id.
+            let res = this.run("tab.close_others", json!({"id": "tb_keep"}), window, cx);
+            assert_eq!(res["closed"], json!(3));
+            assert_eq!(res["skipped"], json!(4));
+            let remaining: Vec<&str> = this.model.space("sp1").unwrap().tabs.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(remaining, ["tb_keep", "tb_idle", "tb_unknown", "tb_dirty", "tb_settled"]);
+        }));
     }
 }
