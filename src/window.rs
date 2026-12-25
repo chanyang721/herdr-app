@@ -2166,9 +2166,11 @@ impl AppWindow {
                         }
                     });
                 } else if !self.health.restarting {
+                    let failed = Rc::downgrade(runtime);
                     let name = copy.inst.name.clone();
                     cx.defer_in(window, move |this, _window, cx| {
-                        if !this.health.restarting
+                        if failed.upgrade().is_some_and(|failed| this.runtime.as_ref().is_some_and(|current| Rc::ptr_eq(&failed, current)))
+                            && !this.health.restarting
                             && this.health.record_unrecovered(BTreeSet::from([name]), msg, Instant::now())
                         {
                             this.schedule_cover_wakeup(cx);
