@@ -55,10 +55,15 @@ export default class DiffReview extends View {
           this.error = (res?.stderr || "git diff failed").trim().slice(0, 200);
           this.files = [];
         } else {
-          const switchedRepo = this.diffSource && (this.diffSource.cwd !== loc.cwd || this.diffSource.on !== loc.on);
-          if (switchedRepo) {
+          const switchedTarget = this.diffSource && (
+            this.diffSource.cwd !== loc.cwd
+            || this.diffSource.on !== loc.on
+            || this.diffSource.terminal !== loc.terminal
+          );
+          if (switchedTarget) {
             this.comments = [];
             this.draftTarget = null;
+            this.input.set_value("");
           }
           this.diffSource = { cwd: loc.cwd, on: loc.on, terminal: loc.terminal };
           this.files = parseUnifiedDiff(res.stdout || "");
