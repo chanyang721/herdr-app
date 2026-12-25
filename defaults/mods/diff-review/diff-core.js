@@ -142,14 +142,16 @@ export function buildSplitRows(rows) {
  */
 export function formatBatchCommentsWithMeta(comments, { maxChars = 6000 } = {}) {
   if (!Array.isArray(comments) || comments.length === 0) {
-    return { text: "", includedIds: [], skippedInvalid: 0 };
+    return { text: "", includedIds: [], partial: null, skippedInvalid: 0 };
   }
   const lines = ["Inline review comments:"];
   const includedIds = [];
+  let partial = null;
   let used = lines[0].length;
   let skippedInvalid = 0;
   for (let idx = 0; idx < comments.length; idx++) {
     const item = comments[idx];
+    const id = item?.id ?? idx;
     const path = String(item?.path ?? "").trim();
     const line = Number(item?.line);
     const body = String(item?.body ?? "").replace(/\s+/g, " ").trim();
@@ -162,33 +164,56 @@ export function formatBatchCommentsWithMeta(comments, { maxChars = 6000 } = {}) 
     const prefix = `- ${path}:${line}${snippetPart} — `;
     let row = `${prefix}${body}`;
     if (used + row.length + 1 > maxChars) {
-      // Never stall the queue on a single comment that alone exceeds maxChars: trim its body
-      // (dropping the optional snippet if needed) so at least one item always makes progress,
-      // and continue checking later comments that fit.
-      if (includedIds.length === 0) {
+      // Never stall the queue or discard unsent text when a single comment alone exceeds maxChars:
+      // emit a bounded head chunk and return the unsent tail in `partial` so the caller keeps it
+      // staged for the next send/copy.
+      if (includedIds.length === 0 && !partial) {
         let basePrefix = prefix;
         if (used + basePrefix.length + 4 > maxChars) {
           basePrefix = `- ${path}:${line} — `;
         }
         const avail = maxChars - used - 1 - basePrefix.length;
         if (avail >= 2) {
-          row = `${basePrefix}${body.slice(0, avail - 1)}…`;
-        } else {
+          const cut = Math.max(1, avail - 1);
+          const head = body.slice(0, cut);
+          const remainder = body.slice(cut).trimStart();
+          row = remainder ? `${basePrefix}${head}…` : `${basePrefix}${head}`;
+          lines.push(row);
+          if (remainder) {
+            partial = { id, remainder };
+          } else {
+            includedIds.push(id);
+          }
+          used += row.length + 1;
           continue;
         }
-      } else {
-        continue;
       }
+      continue;
     }
     lines.push(row);
-    includedIds.push(item.id ?? idx);
+    includedIds.push(id);
     used += row.length + 1;
   }
   return {
     text: lines.length > 1 ? lines.join("\n") : "",
     includedIds,
+    partial,
     skippedInvalid,
   };
+}
+
+export function applyBatchResult(comments, { includedIds = [], partial = null } = {}) {
+  const sentSet = new Set(includedIds);
+  const out = [];
+  for (const comment of comments) {
+    if (sentSet.has(comment.id)) continue;
+    if (partial && comment.id === partial.id) {
+      out.push({ ...comment, body: partial.remainder });
+    } else {
+      out.push(comment);
+    }
+  }
+  return out;
 }
 
 export function formatBatchComments(comments, options) {

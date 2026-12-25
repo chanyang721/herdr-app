@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseUnifiedDiff, wordDiff, buildSplitRows, formatBatchComments, formatBatchCommentsWithMeta } from "../defaults/mods/diff-review/diff-core.js";
+import { parseUnifiedDiff, wordDiff, buildSplitRows, formatBatchComments, formatBatchCommentsWithMeta, applyBatchResult } from "../defaults/mods/diff-review/diff-core.js";
 
 test("parseUnifiedDiff + buildSplitRows pairs modified lines with intra-line word diffs", () => {
   const sample = [
@@ -80,13 +80,27 @@ test("formatBatchCommentsWithMeta reports exact includedIds when capped by maxCh
   assert.ok(!res.text.includes("b.py:2"));
 });
 
-test("formatBatchCommentsWithMeta truncates an oversize first comment instead of stalling the queue", () => {
-  const items = [
-    { id: 1, path: "한글/파일.py", line: 12, snippet: "do_work()", body: "x".repeat(500) },
+test("formatBatchCommentsWithMeta splits an oversize comment across batches without losing unsent text", () => {
+  const fullBody = "A".repeat(45) + "B".repeat(45) + "C".repeat(30);
+  let queue = [
+    { id: 1, path: "한글/파일.py", line: 12, snippet: "do_work()", body: fullBody },
     { id: 2, path: "b.py", line: 3, snippet: "ok()", body: "short" },
   ];
-  const res = formatBatchCommentsWithMeta(items, { maxChars: 120 });
-  assert.equal(res.includedIds.includes(1), true);
-  assert.ok(res.text.length <= 120);
-  assert.ok(res.text.includes("한글/파일.py:12"));
+  const deliveredFor1 = [];
+  let delivered2 = false;
+  for (let step = 0; step < 6 && queue.length > 0; step++) {
+    const batch = formatBatchCommentsWithMeta(queue, { maxChars: 110 });
+    assert.ok(batch.text.length <= 110, `step ${step}: len=${batch.text.length}`);
+    for (const line of batch.text.split("\n").slice(1)) {
+      if (line.includes("한글/파일.py:12")) {
+        const piece = line.split(" — ", 2)[1].replace(/…$/, "");
+        deliveredFor1.push(piece);
+      }
+      if (line.includes("b.py:3")) delivered2 = true;
+    }
+    queue = applyBatchResult(queue, batch);
+  }
+  assert.equal(queue.length, 0);
+  assert.equal(deliveredFor1.join(""), fullBody);
+  assert.equal(delivered2, true);
 });

@@ -5,7 +5,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, hc, checking, theme, settings } from "herdr";
-import { parseUnifiedDiff, buildSplitRows, formatBatchCommentsWithMeta } from "./diff-core.js";
+import { parseUnifiedDiff, buildSplitRows, formatBatchCommentsWithMeta, applyBatchResult } from "./diff-core.js";
 
 const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-c", "core.quotePath=false"];
 
@@ -92,16 +92,17 @@ export default class DiffReview extends View {
 
   sendBatch(cx) {
     if (this.sending || !this.comments.length) return;
-    const { text: payload, includedIds } = formatBatchCommentsWithMeta(this.comments);
-    if (!payload || !includedIds.length) return;
-    const sentSet = new Set(includedIds);
+    const batch = formatBatchCommentsWithMeta(this.comments);
+    const { text: payload, includedIds, partial } = batch;
+    const sentCount = includedIds.length + (partial ? 1 : 0);
+    if (!payload || sentCount === 0) return;
     const targetTerminal = this.diffSource?.terminal ?? null;
     if (!targetTerminal) {
       cx.write_to_clipboard(payload);
-      this.comments = this.comments.filter(c => !sentSet.has(c.id));
+      this.comments = applyBatchResult(this.comments, batch);
       const left = this.comments.length;
       this.notice = left
-        ? `No source terminal; copied ${includedIds.length} comment(s) to clipboard (${left} remaining)`
+        ? `No source terminal; copied ${sentCount} item(s) to clipboard (${left} remaining)`
         : "No source terminal; copied comments to clipboard";
       cx.notify();
       return;
@@ -113,11 +114,11 @@ export default class DiffReview extends View {
       try {
         const res = await hc(["send", "--", targetTerminal, payload]);
         if (res?.code === 0) {
-          this.comments = this.comments.filter(c => !sentSet.has(c.id));
+          this.comments = applyBatchResult(this.comments, batch);
           const left = this.comments.length;
           this.notice = left
-            ? `Sent ${includedIds.length} comment(s) to ${targetTerminal} (${left} remaining)`
-            : `Sent ${includedIds.length} comment(s) to ${targetTerminal}`;
+            ? `Sent ${sentCount} item(s) to ${targetTerminal} (${left} remaining)`
+            : `Sent ${sentCount} item(s) to ${targetTerminal}`;
         } else {
           this.error = (res?.stderr || "hc send failed").trim().slice(0, 200);
         }
