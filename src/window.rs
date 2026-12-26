@@ -18,8 +18,10 @@ use crate::mods::{self, Found, Instance, Request};
 use crate::settings;
 use crate::layout_sync;
 use crate::terminal::{TerminalEvent, TerminalView, scroll_target};
+use crate::window_state::{COVER_DELAY, WindowHealth, is_interrupt_or_timeout};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_base::FocusTrapElement;
 use herdr_shell::action::ShellAction;
 use herdr_shell::{ShellRoot, ShellRuntime, Watcher};
 use serde_json::{Value, json};
@@ -500,9 +502,9 @@ struct LaunchView {
 pub struct AppWindow {
     core: Arc<Core>,
     runtime: Option<Rc<ShellRuntime>>,
-    restarting_mods: bool,
-    load_recovery: Option<Instant>,
-    failed_loads: HashSet<String>,
+    health: WindowHealth,
+    cover_focus: FocusHandle,
+    _cover_timer: Option<Task<()>>,
     mod_stamps: RefCell<HashMap<String, crate::files::ModStamp>>,
     chrome: Node,
     /// Which layout `chrome` is (`layouts/<name>.json`).
@@ -653,9 +655,9 @@ impl AppWindow {
         let mut w = AppWindow {
             core,
             runtime,
-            restarting_mods: false,
-            load_recovery: None,
-            failed_loads: HashSet::new(),
+            health: WindowHealth::default(),
+            cover_focus: cx.focus_handle(),
+            _cover_timer: None,
             mod_stamps: RefCell::new(HashMap::new()),
             chrome: default_layout("main"),
             layout_name: "main".into(),
@@ -2148,15 +2150,30 @@ impl AppWindow {
             }
             Err(e) => {
                 tracing::warn!("mod {} failed to load: {e:#}", copy.inst.name);
-                copy.error = Some(format!("{e:#}"));
-                if !self.restarting_mods && (out_of_memory(&e) || runtime.memory_share() >= RESTART_MODS_AT) {
+                let msg = format!("{e:#}");
+                copy.error = Some(msg.clone());
+                let recoverable = out_of_memory(&e)
+                    || is_interrupt_or_timeout(&e)
+                    || runtime.memory_share() >= RESTART_MODS_AT;
+                if !self.health.restarting && recoverable {
                     // Finish mounting before retrying all copies. Other failures on
                     // this VM must not restart the replacement again.
                     let failed = Rc::downgrade(runtime);
                     let name = copy.inst.name.clone();
                     cx.defer_in(window, move |this, window, cx| {
                         if failed.upgrade().is_some_and(|failed| this.runtime.as_ref().is_some_and(|current| Rc::ptr_eq(&failed, current))) {
-                            this.recover_mods(&BTreeSet::from([name]), window, cx);
+                            this.recover_mods(&BTreeSet::from([name]), Some(msg), window, cx);
+                        }
+                    });
+                } else if !self.health.restarting {
+                    let failed = Rc::downgrade(runtime);
+                    let name = copy.inst.name.clone();
+                    cx.defer_in(window, move |this, _window, cx| {
+                        if failed.upgrade().is_some_and(|failed| this.runtime.as_ref().is_some_and(|current| Rc::ptr_eq(&failed, current)))
+                            && !this.health.restarting
+                            && this.health.record_unrecovered(BTreeSet::from([name]), msg, Instant::now())
+                        {
+                            this.schedule_cover_wakeup(cx);
                         }
                     });
                 }
@@ -4789,6 +4806,7 @@ impl AppWindow {
                     None => self.copies.get(&o.slot).map(|c| c.inst.name.clone()),
                 }).collect::<Vec<_>>(),
                 "errors": errors,
+                "health": self.health.status_json(Instant::now()),
             });
         }
         json!({ "error": "expected { do }, { ls }, { commands } or { status }" })
@@ -4924,7 +4942,7 @@ impl AppWindow {
         if edited.is_empty() {
             return;
         }
-        self.failed_loads.retain(|name| !edited.contains(name));
+        self.health.clear_edited(&edited);
         // Copies that load now (a new folder, a fixed failed load) already run the
         // saved code: reloading them too would start them twice.
         let loaded: BTreeSet<u64> = self.copies.values().filter(|c| c.root.is_some()).map(|c| c.id).collect();
@@ -4942,44 +4960,58 @@ impl AppWindow {
         if runtime.memory_share() >= RESTART_MODS_AT
             && self.copies.values().any(|c| edited.contains(&c.inst.name) && loaded.contains(&c.id))
         {
-            if self.load_recovery.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) && self.copies.values().all(|c| c.error.is_none()) {
-                self.restart_mods(window, cx);
+            if self.health.cooldown_elapsed(Instant::now()) && self.copies.values().all(|c| c.error.is_none()) {
+                self.restart_mods_inner(true, window, cx);
                 return;
             }
-            if self.recover_mods(&edited, window, cx) {
+            if self.recover_mods(&edited, Some("mod VM memory near limit".into()), window, cx) {
                 return;
             }
         }
         let mut exhausted = BTreeSet::new();
+        let mut first_error: Option<String> = None;
         for copy in self.copies.values_mut().filter(|c| edited.contains(&c.inst.name) && loaded.contains(&c.id)) {
             let Some(root) = &copy.root else { continue };
             let near_limit = runtime.memory_share() >= RESTART_MODS_AT;
             let error = runtime.reload_now(root, window, cx).err();
-            if error.as_ref().is_some_and(|e| near_limit || out_of_memory(e) || runtime.memory_share() >= RESTART_MODS_AT) {
+            if error.as_ref().is_some_and(|e| near_limit || out_of_memory(e) || is_interrupt_or_timeout(e) || runtime.memory_share() >= RESTART_MODS_AT) {
                 exhausted.insert(copy.inst.name.clone());
             }
             let error = error.map(|e| format!("{e:#}"));
             if let Some(e) = &error {
                 tracing::warn!("mod reload failed: {e}");
+                first_error.get_or_insert_with(|| e.clone());
             }
             copy.error = error;
         }
         if !exhausted.is_empty() {
-            self.recover_mods(&exhausted, window, cx);
+            self.recover_mods(&exhausted, first_error, window, cx);
+        } else if self.copies.values().all(|c| c.error.is_none()) {
+            self.health.mark_healthy();
+            self._cover_timer = None;
+            if self.cover_focus.contains_focused(window, cx) {
+                self.restore_focus(window, cx);
+            }
         }
     }
 
-    fn recover_mods(&mut self, names: &BTreeSet<String>, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.load_recovery.is_some_and(|last| last.elapsed() < Duration::from_secs(60))
-            || names.iter().all(|name| self.failed_loads.contains(name))
-        {
+    fn schedule_cover_wakeup(&mut self, cx: &mut Context<Self>) {
+        self._cover_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COVER_DELAY).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+    }
+
+    fn recover_mods(&mut self, names: &BTreeSet<String>, reason: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        if !self.health.can_auto_recover(names, now) {
+            let msg = reason.unwrap_or_else(|| "mod recovery limit reached".to_owned());
+            if self.health.record_unrecovered(names.clone(), msg, now) {
+                self.schedule_cover_wakeup(cx);
+            }
             return false;
         }
-        if !self.restart_mods(window, cx) {
-            return false;
-        }
-        self.load_recovery = Some(Instant::now());
-        true
+        self.restart_mods_inner(true, window, cx)
     }
 
     /// The window's mods on a new VM, as when the window opens: every copy
@@ -4987,14 +5019,22 @@ impl AppWindow {
     /// dialogs and windows too (toasts close). Hidden copies start fresh when
     /// shown. Terminals, the core and the layout stay.
     fn restart_mods(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.restart_mods_inner(false, window, cx)
+    }
+
+    fn restart_mods_inner(&mut self, automatic: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let fresh = match ShellRuntime::replace_default(cx) {
             Ok(fresh) => fresh,
             Err(e) => {
-                tracing::error!("could not start a new script runtime: {e:#}");
+                let msg = format!("could not start a new script runtime: {e:#}");
+                tracing::error!("{msg}");
+                if self.health.record_failed_restart(msg, Instant::now()) {
+                    self.schedule_cover_wakeup(cx);
+                }
                 return false;
             }
         };
-        tracing::warn!("mod memory was nearly used up; restarting this window's mods");
+        tracing::warn!("restarting this window's mods on a fresh VM");
         if let Some(events) = &self.file_events {
             fresh.set_source_revision_provider(events.revision_provider());
         }
@@ -5017,7 +5057,7 @@ impl AppWindow {
         }
         self.runtime = Some(fresh);
         // A failure in the fresh VM gets reported, not retried forever.
-        self.restarting_mods = true;
+        self.health.begin_restart();
         // The frame takes the keyboard first, as when it opened.
         if let Some(focus) = self.overlays.iter().rev().find(|o| o.kind.modal_keys()).map(|o| o.focus.clone()) {
             focus.focus(window, cx);
@@ -5032,10 +5072,16 @@ impl AppWindow {
             self.copies.insert(slot, copy);
         }
         self.sync(window, cx);
-        self.restarting_mods = false;
-        if self.copies.values().any(|c| c.error.is_some()) {
-            self.load_recovery = Some(Instant::now());
-            self.failed_loads.extend(self.copies.values().filter(|c| c.error.is_some()).map(|c| c.inst.name.clone()));
+        let failed: BTreeSet<String> = self.copies.values().filter(|c| c.error.is_some()).map(|c| c.inst.name.clone()).collect();
+        let reason = self.copies.values().find_map(|c| c.error.clone());
+        self.health.finish_restart(failed, reason, Instant::now(), automatic);
+        if matches!(self.health.phase, crate::window_state::Phase::Degraded { .. }) {
+            self.schedule_cover_wakeup(cx);
+        } else {
+            self._cover_timer = None;
+            if self.cover_focus.contains_focused(window, cx) {
+                self.restore_focus(window, cx);
+            }
         }
         true
     }
@@ -5751,7 +5797,7 @@ impl AppWindow {
                         .items_center()
                         .justify_center()
                         .when(!o.modal, |d| d.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| this.close_overlay(&id, w, cx))))
-                        .child(body)
+                        .child(body.focus_trap(SharedString::from(format!("trap-{}", o.id)), &o.focus))
                         .into_any_element(),
                 ),
                 OverlayKind::Popup => {
@@ -6502,6 +6548,83 @@ impl Render for AppWindow {
         let tracker = self.float_tracker(cx);
         let win_tracker = self.window_tracker(cx);
         let pane_drag = self.pane_drag_layer(cx);
+        let now = Instant::now();
+        let recovery_cover = self.health.cover_reason(now).map(|reason| {
+            if !self.cover_focus.contains_focused(window, cx) {
+                self.cover_focus.focus(window, cx);
+            }
+            let detail = reason.to_owned();
+            let card = div()
+                .id("recovery-cover-card")
+                .track_focus(&self.cover_focus)
+                .w(settings::z(420.0))
+                .p(settings::z(16.0))
+                .bg(c("popover"))
+                .border_1()
+                .border_color(c("border"))
+                .rounded(settings::z(8.0))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(settings::z(10.0))
+                .child(div().text_size(settings::z(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c("foreground")).child("Window UI stalled or failed to recover"))
+                .child(div().text_size(settings::z(12.0)).text_color(c("muted")).child(detail))
+                .child(
+                    div()
+                        .flex()
+                        .gap(settings::z(8.0))
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("recovery-show-anyway")
+                                .px(settings::z(10.0))
+                                .py(settings::z(6.0))
+                                .rounded(settings::z(6.0))
+                                .border_1()
+                                .border_color(c("border"))
+                                .text_size(settings::z(12.0))
+                                .text_color(c("foreground"))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.health.dismiss_cover();
+                                    this._cover_timer = None;
+                                    this.restore_focus(window, cx);
+                                    cx.notify();
+                                }))
+                                .child("Show anyway"),
+                        )
+                        .child(
+                            div()
+                                .id("recovery-reload")
+                                .px(settings::z(10.0))
+                                .py(settings::z(6.0))
+                                .rounded(settings::z(6.0))
+                                .bg(c("accent"))
+                                .text_size(settings::z(12.0))
+                                .text_color(c("background"))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.restart_mods(window, cx);
+                                    cx.notify();
+                                }))
+                                .child("Reload"),
+                        ),
+                );
+            div()
+                .id("recovery-cover-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(card)
+                .into_any_element()
+        });
         div()
             .id("herdr")
             .track_focus(&self.focus)
@@ -6513,6 +6636,9 @@ impl Render for AppWindow {
             .text_color(c("foreground"))
             .font_family(settings::get().ui_font_family.clone())
             .on_action(cx.listener(|this, a: &ShellAction, w, cx| {
+                if this.health.is_inert(Instant::now()) {
+                    return;
+                }
                 #[cfg(any(target_os = "macos", test))]
                 if matches!(a.id(), "terminal.copy" | "terminal.paste")
                     && crate::macos::dispatch_edit(a, this.terms.values().any(|t| t.view.read(cx).owns_keyboard_focus(w, cx)), w, cx) {
@@ -6528,6 +6654,9 @@ impl Render for AppWindow {
                 this.run_action(a.id(), w, cx);
             }))
             .on_action(cx.listener(|this, a: &crate::keys::CommandBinding, w, cx| {
+                if this.health.is_inert(Instant::now()) {
+                    return;
+                }
                 match a.command() {
                     Ok((name, args)) => {
                         #[cfg(target_os = "macos")]
@@ -6580,6 +6709,7 @@ impl Render for AppWindow {
             }))
             .child(tree)
             .children(overlays)
+            .children(recovery_cover)
             .children(tracker)
             .children(win_tracker)
             .child(pane_drag)
@@ -8043,7 +8173,7 @@ export default class TestSettings extends Settings {
         assert_eq!(errors.len(), 1, "the capped reload error is reported");
         view.update(cx, |this, _| {
             assert!(std::rc::Rc::ptr_eq(&fresh.upgrade().unwrap(), this.runtime.as_ref().unwrap()));
-            this.load_recovery = Some(std::time::Instant::now() - std::time::Duration::from_secs(61));
+            this.health.last_recovery = Some(std::time::Instant::now() - std::time::Duration::from_secs(61));
         });
         assert_eq!(edit_heavy(&view, 3, 140, cx), (1, vec![]));
         assert!(fresh.upgrade().is_none(), "a later edit can recover again");
@@ -8258,7 +8388,7 @@ export default class TestSettings extends Settings {
         let fresh = view.update(cx, |this, _| std::rc::Rc::downgrade(this.runtime.as_ref().unwrap()));
         for (layout, expired) in [("bad-b", false), ("bad-a", false), ("bad-other", false), ("bad-b", true)] {
             if expired {
-                view.update(cx, |this, _| this.load_recovery = Some(std::time::Instant::now() - std::time::Duration::from_secs(61)));
+                view.update(cx, |this, _| this.health.last_recovery = Some(std::time::Instant::now() - std::time::Duration::from_secs(61)));
             }
             cx.update(|window, cx| view.update(cx, |this, cx| {
                 this.switch_layout(Some(layout), window, cx);
@@ -8285,7 +8415,7 @@ export default class TestSettings extends Settings {
         }));
         cx.executor().advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
-        let state = view.update(cx, |this, _| format!("cooldown={:?} suppressed={:?} copies={:?}", this.load_recovery.map(|t| t.elapsed()), this.failed_loads, this.copies.values().map(|c| (&c.inst.name, &c.error)).collect::<Vec<_>>()));
+        let state = view.update(cx, |this, _| format!("cooldown={:?} suppressed={:?} copies={:?}", this.health.last_recovery.map(|t| t.elapsed()), this.health.failed_loads, this.copies.values().map(|c| (&c.inst.name, &c.error)).collect::<Vec<_>>()));
         assert!(fresh.upgrade().is_none(), "its own source edit allows another recovery: {state}");
         view.update(cx, |this, _| {
             assert_eq!(this.copies.values().filter(|c| c.error.is_some()).count(), 1);
