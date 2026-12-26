@@ -231,6 +231,7 @@ const EXTRA_NULLARY: &[(&str, NullaryFn)] = &[
     ("font_bold", |style| style.font_bold()),
     ("font_extrabold", |style| style.font_extrabold()),
     ("font_black", |style| style.font_black()),
+    ("italic", |style| style.italic()),
 ];
 
 struct StyleTable {
@@ -373,6 +374,7 @@ const EXTRA_NULLARY_DOCS: &[(&str, &str)] = &[
         "Sets the font weight to extra bold (800).",
     ),
     ("font_black", "Sets the font weight to black (900)."),
+    ("italic", "Sets the font style to italic."),
 ];
 
 /// Applies a no-argument style method.

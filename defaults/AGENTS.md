@@ -786,9 +786,13 @@ The main ones:
   shell (including fish), which stays open after the agent exits. A terminal
   that exits with a nonzero code within two seconds of launch shows an error
   toast with its exit code and last output lines. Or `tab.new {name?, space?, mod,
-  props?, focus?}` for a tab whose only pane is a mod (a file, a board; split a shell
-  in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
+  props?, focus?, preview?}` for a tab whose only pane is a mod (a file, a board;
+  `preview: true` opens or reuses a read-only preview tab; split a shell
+  in beside it like any tab), `tab.pin {id?}` (pin a preview tab so it won't be replaced),
+  `tab.close {id?, confirmed?}` (closing the last tab
   closes its space and asks first unless confirmed),
+  `tab.close_others {id?}`, `tab.close_right {id?}` (batch-close non-protected tabs in
+  the space; live/unknown terminals, settled, and unsaved tabs stay open),
   `tab.rename {id?, name}` ("": its number again), `tab.move {id?, index | by}` (by: places left (-) or right (+), skipping settled tabs as `tab.next` does, wrapping),
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
