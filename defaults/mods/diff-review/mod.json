@@ -1,0 +1,6 @@
+{
+  "place": "none",
+  "title": "Diff review",
+  "overlay": { "kind": "dialog", "width": 0.85, "height": 0.85 },
+  "palette": [{ "title": "Diff review", "command": "mod.open", "args": { "name": "diff-review" }, "words": "git diff review comments" }]
+}
