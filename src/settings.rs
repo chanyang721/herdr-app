@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 /// A terminal palette, as herdr-app shipped them.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Palette {
     background: u32,
     foreground: u32,
@@ -188,7 +188,8 @@ fn palette(name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
 }
 
 fn parse_theme_file(name: &str, text: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
-    let f: ThemeFile = serde_json::from_str(text).map_err(|e| format!("themes/{name}.json: {e}"))?;
+    let f: ThemeFile = serde_json::from_str(text)
+        .map_err(|e| format!("themes/{name}.json:{}:{}: {e}", e.line(), e.column()))?;
     let c = |k: &str, v: &str| {
         let h = v.trim().trim_start_matches('#');
         (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().ok_or(format!("themes/{name}.json: {k} {v:?} is not #rrggbb"))
@@ -948,15 +949,21 @@ pub fn set(s: Settings) -> bool {
     });
     CURRENT.with(|c| {
         // Read the theme even when the settings are the same: its file may
-        // have new colors under the same name.
-        let (p, mut colors) = palette(&s.theme).unwrap_or_else(|_| (GRAPHITE.clone(), BTreeMap::new()));
-        colors.extend(s.colors.clone());
-        let theme = resolve(&p, &colors);
-        if *c.borrow().0 == s && *c.borrow().1 == theme {
+        // have new colors under the same name. On parse/load error, keep the
+        // last-good resolved theme instead of clobbering it with Graphite
+        // (initial startup already starts from Graphite).
+        let theme = match palette(&s.theme) {
+            Ok((p, mut colors)) => {
+                colors.extend(s.colors.clone());
+                Rc::new(resolve(&p, &colors))
+            }
+            Err(_) => c.borrow().1.clone(),
+        };
+        if *c.borrow().0 == s && *c.borrow().1 == *theme {
             return false;
         }
         herdr_shell::set_pixel_scale(s.zoom);
-        *c.borrow_mut() = (Rc::new(s), Rc::new(theme));
+        *c.borrow_mut() = (Rc::new(s), theme);
         true
     })
 }
@@ -1401,5 +1408,30 @@ mod tests {
         let choices = super::parse_connection_choices(settings).unwrap();
         assert_eq!(choices.wsl.as_deref(), Some("Ubuntu"));
         assert_eq!(choices.core.as_deref(), Some("/opt/herdr/hc"));
+    }
+
+    #[test]
+    fn invalid_theme_reload_preserves_last_good_palette() {
+        let err = super::parse_theme_file("broken", "{\n  \"background\": }\n").unwrap_err();
+        assert!(err.starts_with("themes/broken.json:2:"), "expected file:line:col in {err}");
+
+        let paper_settings = Settings { theme: "paper".into(), ..Settings::default() };
+        let _ = super::set(paper_settings);
+        let good_bg = super::theme().get("background").cloned();
+        assert_eq!(good_bg.as_deref(), Some("#ffffff"));
+
+        let missing = Settings {
+            theme: "no-such-theme-h1-test".into(),
+            theme_light: "no-such-theme-h1-test".into(),
+            theme_dark: "no-such-theme-h1-test".into(),
+            ..Settings::default()
+        };
+        assert!(!missing.problems().is_empty());
+        let _ = super::set(missing);
+        assert_eq!(
+            super::theme().get("background").map(String::as_str),
+            Some("#ffffff"),
+            "invalid theme reload must retain the last-good palette instead of falling back to Graphite"
+        );
     }
 }

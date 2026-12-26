@@ -361,12 +361,10 @@ const SWAP: &str = "#swap";
 /// new VM instead of reloading into the old one (`files_changed`).
 const RESTART_MODS_AT: f64 = 0.75;
 
-/// QuickJS reports allocation failures both as exceptions and as host errors.
+/// QuickJS reports allocation failures as typed OOM `CodeError`s or host allocation errors,
+/// never arbitrary user exceptions whose message happens to contain "out of memory".
 fn out_of_memory(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        let message = cause.to_string();
-        message.contains("out of memory") || message.contains("Allocation failed while creating object")
-    })
+    ShellRuntime::is_out_of_memory(error)
 }
 
 struct Copy {
@@ -504,6 +502,11 @@ pub struct AppWindow {
     load_recovery: Option<Instant>,
     failed_loads: HashSet<String>,
     mod_stamps: RefCell<HashMap<String, crate::files::ModStamp>>,
+    /// Non-hot-swappable changes that require restarting mods or Herdr.
+    restart_needed: BTreeMap<String, String>,
+    boot_core: Option<Option<String>>,
+    boot_wsl: Option<Option<String>>,
+    last_theme_error: Option<String>,
     chrome: Node,
     /// Which layout `chrome` is (`layouts/<name>.json`).
     layout_name: String,
@@ -657,6 +660,10 @@ impl AppWindow {
             load_recovery: None,
             failed_loads: HashSet::new(),
             mod_stamps: RefCell::new(HashMap::new()),
+            restart_needed: BTreeMap::new(),
+            boot_core: None,
+            boot_wsl: None,
+            last_theme_error: None,
             chrome: default_layout("main"),
             layout_name: "main".into(),
             agent: None,
@@ -1149,8 +1156,15 @@ impl AppWindow {
         }
         let s = settings::Settings::compose(&self.person, &self.shown_chrome().look, self.system_dark);
         let problems = s.problems();
-        if !problems.is_empty() {
-            self.report_layout(&problems.join("; "));
+        if problems.is_empty() {
+            self.last_theme_error = None;
+        } else {
+            let message = problems.join("; ");
+            self.report_layout(&message);
+            if self.runtime.is_some() && self.last_theme_error.as_deref() != Some(message.as_str()) {
+                self.last_theme_error = Some(message.clone());
+                self.show_notice_toast("Theme reload failed (kept previous)", &message, "error", window, cx);
+            }
         }
         if settings::set(s) {
             for term in self.terms.values() {
@@ -1163,7 +1177,27 @@ impl AppWindow {
         }
     }
 
-    fn read_config(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
+    fn show_notice_toast(&mut self, title: &str, body: &str, level: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runtime.is_none() {
+            return;
+        }
+        self.open_overlay(
+            mods::new_overlay_id(),
+            json!({
+                "kind": "toast",
+                "notification": {
+                    "title": title,
+                    "body": body,
+                    "level": level,
+                }
+            }),
+            window,
+            cx,
+        );
+    }
+
+    fn read_config(&mut self, cx: &mut Context<Self>) -> (bool, bool, Vec<String>) {
+        let mut restart_notices = Vec::new();
         let s_time = mtime(&settings::path());
         let settings_changed = s_time.is_none() || s_time != self.watched.settings;
         if settings_changed {
@@ -1174,6 +1208,24 @@ impl AppWindow {
             }
             match loaded {
                 Ok(p) => {
+                    if self.boot_core.is_none() {
+                        self.boot_core = Some(p.core.clone());
+                        self.boot_wsl = Some(p.wsl.clone());
+                    } else {
+                        for (key, current, boot, label) in [
+                            ("settings:core", &p.core, self.boot_core.as_ref().unwrap(), "core"),
+                            ("settings:wsl", &p.wsl, self.boot_wsl.as_ref().unwrap(), "wsl"),
+                        ] {
+                            if current != boot {
+                                let msg = format!("settings.json changed '{label}'; restart Herdr to apply");
+                                if self.restart_needed.insert(key.to_owned(), msg.clone()).as_deref() != Some(msg.as_str()) {
+                                    restart_notices.push(msg);
+                                }
+                            } else {
+                                self.restart_needed.remove(key);
+                            }
+                        }
+                    }
                     self.option_projection_dirty = true;
                     self.person = p;
                     let _ = std::fs::remove_file(file("settings.error"));
@@ -1209,11 +1261,14 @@ impl AppWindow {
             }
             self.watched.programs = p_time;
         }
-        (settings_changed, programs_changed)
+        (settings_changed, programs_changed, restart_notices)
     }
 
     fn reload_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (settings_changed, programs_changed) = self.read_config(cx);
+        let (settings_changed, programs_changed, restart_notices) = self.read_config(cx);
+        for notice in restart_notices {
+            self.show_notice_toast("Restart required", &notice, "warning", window, cx);
+        }
         if settings_changed {
             let changed = self.refresh_option_projection();
             self.apply_look(window, cx);
@@ -4789,6 +4844,7 @@ impl AppWindow {
                     None => self.copies.get(&o.slot).map(|c| c.inst.name.clone()),
                 }).collect::<Vec<_>>(),
                 "errors": errors,
+                "restart_needed": self.restart_needed.values().cloned().collect::<Vec<_>>(),
             });
         }
         json!({ "error": "expected { do }, { ls }, { commands } or { status }" })
@@ -4936,36 +4992,113 @@ impl AppWindow {
             self.sync(window, cx);
         }
         let Some(runtime) = self.runtime.clone() else { return };
-        // A reload keeps the code it replaces: QuickJS frees evaluated modules
-        // only with the whole context. Before the window's VM runs out, start a
-        // new one, which also loads the saved code.
-        if runtime.memory_share() >= RESTART_MODS_AT
-            && self.copies.values().any(|c| edited.contains(&c.inst.name) && loaded.contains(&c.id))
-        {
-            if self.load_recovery.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) && self.copies.values().all(|c| c.error.is_none()) {
-                self.restart_mods(window, cx);
-                return;
-            }
-            if self.recover_mods(&edited, window, cx) {
-                return;
+        let loaded_edited: BTreeSet<String> = self
+            .copies
+            .values()
+            .filter(|c| edited.contains(&c.inst.name) && loaded.contains(&c.id))
+            .map(|c| c.inst.name.clone())
+            .collect();
+        if loaded_edited.is_empty() {
+            return;
+        }
+        // Pre-validate edited mods (manifest + JS syntax/relative imports) in a
+        // scratch context before touching live copies or restarting the VM.
+        // Precheck never evaluates top-level code or runs `init()`.
+        let mut valid_edited = BTreeSet::new();
+        let mut precheck_failed: BTreeMap<String, (String, bool)> = BTreeMap::new();
+        for name in &loaded_edited {
+            if let Some(folder) = self.folders.get(name) {
+                match ShellRuntime::precheck_app(&folder.dir, "main.js") {
+                    Ok(()) => {
+                        valid_edited.insert(name.clone());
+                    }
+                    Err(e) => {
+                        let oom = out_of_memory(&e);
+                        precheck_failed.insert(name.clone(), (format!("{e:#}"), oom));
+                    }
+                }
+            } else {
+                valid_edited.insert(name.clone());
             }
         }
+        for (name, (msg, is_oom)) in &precheck_failed {
+            tracing::warn!("mod {name} precheck failed: {msg}");
+            for copy in self.copies.values_mut().filter(|c| c.inst.name == *name && loaded.contains(&c.id)) {
+                copy.error = Some(msg.clone());
+            }
+            if *is_oom && runtime.memory_share() >= RESTART_MODS_AT {
+                let note = format!("mod '{name}' could not be prechecked while VM memory is high; restart Herdr to apply");
+                self.restart_needed.insert(format!("mod:{name}"), note);
+            }
+            self.show_notice_toast(&format!("{name} reload failed"), msg, "error", window, cx);
+        }
+        if valid_edited.is_empty() {
+            return;
+        }
+        // Always attempt in-place reload first so a non-OOM runtime/init() error
+        // never triggers a premature VM restart that destroys healthy live copies
+        // (even when memory_share >= RESTART_MODS_AT). Only an actual OOM during
+        // reload triggers a fresh VM swap.
+        let healthy_before = self.copies.values().all(|c| c.error.is_none());
+        let high_memory_before = runtime.memory_share() >= RESTART_MODS_AT;
         let mut exhausted = BTreeSet::new();
-        for copy in self.copies.values_mut().filter(|c| edited.contains(&c.inst.name) && loaded.contains(&c.id)) {
+        let mut has_non_oom_error = false;
+        let mut reload_errors: BTreeMap<String, String> = BTreeMap::new();
+        for copy in self.copies.values_mut().filter(|c| valid_edited.contains(&c.inst.name) && loaded.contains(&c.id)) {
             let Some(root) = &copy.root else { continue };
             let near_limit = runtime.memory_share() >= RESTART_MODS_AT;
             let error = runtime.reload_now(root, window, cx).err();
-            if error.as_ref().is_some_and(|e| near_limit || out_of_memory(e) || runtime.memory_share() >= RESTART_MODS_AT) {
-                exhausted.insert(copy.inst.name.clone());
+            if let Some(err) = error.as_ref() {
+                if out_of_memory(err) {
+                    exhausted.insert(copy.inst.name.clone());
+                } else {
+                    has_non_oom_error = true;
+                }
             }
             let error = error.map(|e| format!("{e:#}"));
             if let Some(e) = &error {
                 tracing::warn!("mod reload failed: {e}");
+                reload_errors.entry(copy.inst.name.clone()).or_insert_with(|| e.clone());
+                if near_limit || runtime.memory_share() >= RESTART_MODS_AT {
+                    let note = format!("mod '{}' failed to reload while VM memory is high; previous view kept", copy.inst.name);
+                    self.restart_needed.insert(format!("mod:{}", copy.inst.name), note);
+                }
             }
             copy.error = error;
         }
+        for name in &valid_edited {
+            if !reload_errors.contains_key(name) {
+                self.restart_needed.remove(&format!("mod:{name}"));
+            }
+        }
+        let mut recovered = false;
         if !exhausted.is_empty() {
-            self.recover_mods(&exhausted, window, cx);
+            if !precheck_failed.is_empty() || has_non_oom_error {
+                for name in &exhausted {
+                    let note = format!("mod '{name}' needs a clean VM restart once the failed mod is fixed");
+                    self.restart_needed.insert(format!("mod:{name}"), note);
+                }
+            } else if high_memory_before
+                && healthy_before
+                && self.load_recovery.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+            {
+                // Healthy proactive refresh of a full VM (uncapped when every edited mod is valid).
+                recovered = self.restart_mods(window, cx);
+            } else {
+                recovered = self.recover_mods(&exhausted, window, cx);
+            }
+            if !recovered {
+                for name in &exhausted {
+                    let note = format!("mod '{name}' ran out of VM memory during reload; restart required");
+                    self.restart_needed.insert(format!("mod:{name}"), note);
+                }
+            }
+        }
+        for (name, msg) in reload_errors {
+            if recovered && exhausted.contains(&name) {
+                continue;
+            }
+            self.show_notice_toast(&format!("{name} reload failed"), &msg, "error", window, cx);
         }
     }
 
@@ -5016,6 +5149,7 @@ impl AppWindow {
             self.remove_copy(&slot, window, cx);
         }
         self.runtime = Some(fresh);
+        self.restart_needed.retain(|k, _| !k.starts_with("mod:"));
         // A failure in the fresh VM gets reported, not retried forever.
         self.restarting_mods = true;
         // The frame takes the keyboard first, as when it opened.
@@ -8076,6 +8210,88 @@ export default class TestSettings extends Settings {
     }
 
     #[test]
+    fn syntax_error_near_vm_limit_keeps_live_copy_and_toasts() {
+        in_own_process("syntax_error_keeps_live_copy");
+    }
+
+    #[gpui::test]
+    fn syntax_error_keeps_live_copy(cx: &mut gpui::TestAppContext) {
+        if !running_alone("syntax_error_keeps_live_copy") {
+            return;
+        }
+        let (view, cx) = open_heavy(cx, 200);
+        let first = view.update(cx, |this, _| std::rc::Rc::downgrade(this.runtime.as_ref().unwrap()));
+        assert!(view.update(cx, |this, _| this.runtime.as_ref().unwrap().memory_share()) >= super::RESTART_MODS_AT);
+
+        let dir = crate::mods::app_dir().join("mods/heavy");
+        std::fs::write(dir.join("main.js"), "export default class {\n  let = ;\n}\n").unwrap();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.files_changed(vec!["mods/heavy/main.js".into()], window, cx);
+        }));
+        cx.run_until_parked();
+
+        view.update(cx, |this, _| {
+            assert!(
+                std::rc::Rc::ptr_eq(&first.upgrade().unwrap(), this.runtime.as_ref().unwrap()),
+                "syntax error at high VM memory must not restart the VM or destroy live copies"
+            );
+            assert_eq!(
+                this.copies.values().filter(|c| c.inst.name == "heavy" && c.root.is_some()).count(),
+                1,
+                "live heavy copy stays mounted"
+            );
+            let errors: Vec<_> = this
+                .copies
+                .values()
+                .filter(|c| c.inst.name == "heavy")
+                .filter_map(|c| c.error.as_deref())
+                .collect();
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("main.js:2"), "expected file:line in `{}`", errors[0]);
+            assert!(
+                this.overlays.iter().any(|o| o.kind == super::OverlayKind::Toast),
+                "failed reload must show an error toast"
+            );
+        });
+    }
+
+    #[test]
+    fn runtime_reload_error_near_limit_keeps_live_copy_and_marks_restart_needed() {
+        in_own_process("runtime_error_near_limit");
+    }
+
+    #[gpui::test]
+    fn runtime_error_near_limit(cx: &mut gpui::TestAppContext) {
+        if !running_alone("runtime_error_near_limit") {
+            return;
+        }
+        let (view, cx) = open_heavy(cx, 200);
+        let first = view.update(cx, |this, _| std::rc::Rc::downgrade(this.runtime.as_ref().unwrap()));
+        // Even with NO cooldown active while memory_share >= RESTART_MODS_AT, a
+        // runtime init() error must keep the previous live copy without restarting.
+        assert!(view.update(cx, |this, _| this.runtime.as_ref().unwrap().memory_share()) >= super::RESTART_MODS_AT);
+        let dir = crate::mods::app_dir().join("mods/heavy");
+        std::fs::write(
+            dir.join("main.js"),
+            "import { View } from 'gpui-kit';\nexport default class extends View { init() { throw new Error('not out of memory'); } render() { return null; } }\n",
+        ).unwrap();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.files_changed(vec!["mods/heavy/main.js".into()], window, cx);
+        }));
+        cx.run_until_parked();
+
+        view.update(cx, |this, _| {
+            assert!(
+                std::rc::Rc::ptr_eq(&first.upgrade().unwrap(), this.runtime.as_ref().unwrap()),
+                "non-OOM runtime error near VM limit must not restart the VM"
+            );
+            assert_eq!(this.copies.values().filter(|c| c.inst.name == "heavy" && c.root.is_some()).count(), 1);
+            assert!(this.restart_needed.contains_key("mod:heavy"), "restart_needed should record mod:heavy");
+            assert!(this.overlays.iter().any(|o| o.kind == super::OverlayKind::Toast));
+        });
+    }
+
+    #[test]
     fn failed_mass_mounts_retry_on_a_fresh_vm() {
         in_own_process("mounts_restart_full_vm");
     }
@@ -8276,7 +8492,7 @@ export default class TestSettings extends Settings {
                 assert!(std::rc::Rc::ptr_eq(&fresh.upgrade().unwrap(), this.runtime.as_ref().unwrap()), "{layout} must not restart the VM");
                 assert!(this.runtime.as_ref().unwrap().memory_share() >= super::RESTART_MODS_AT);
                 assert_eq!(this.copies.values().filter(|c| c.error.is_some()).count(), 1);
-                assert_eq!(this.copies.values().filter(|c| c.root.is_some()).count(), 1);
+                assert_eq!(this.copies.values().filter(|c| c.inst.name == "heavy" && c.root.is_some()).count(), 1);
             });
         }
         std::fs::write(home.join("mods/broken/main.js"), "throw null;").unwrap();

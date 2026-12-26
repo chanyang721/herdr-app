@@ -1659,6 +1659,64 @@ impl ShellRuntime {
         })
     }
 
+    /// Returns true only for genuine QuickJS/host allocation failures, never
+    /// for user JavaScript exceptions whose text happens to mention "out of memory".
+    pub fn is_out_of_memory(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            if let Some(code) = cause.downcast_ref::<CodeError>() {
+                return code.out_of_memory;
+            }
+            if let Some(js) = cause.downcast_ref::<JsError>() {
+                return matches!(js, JsError::Allocation);
+            }
+            let message = cause.to_string();
+            message == "out of memory"
+                || message.starts_with("out of memory\n")
+                || message.contains("Allocation failed while creating object")
+        })
+    }
+
+    /// Pre-validates an application's manifest and JavaScript module syntax
+    /// (entry + static relative imports inside the app root) in an isolated
+    /// scratch QuickJS runtime without evaluating top-level code or calling
+    /// `init()`.
+    pub fn precheck_app(dir: &Path, entry: &str) -> Result<()> {
+        let root = crate::runtime::resolve_app_root(dir, entry)?;
+        if root.join(crate::plugin::MANIFEST_FILE).is_file() {
+            let _ = crate::plugin::PluginManifest::read(&root)?;
+        }
+        let mod_json = root.join("mod.json");
+        if mod_json.is_file() {
+            let text = std::fs::read_to_string(&mod_json)
+                .with_context(|| format!("reading {}", mod_json.display()))?;
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| anyhow!("mod.json:{}:{}: {e}", e.line(), e.column()))?;
+            if !value.is_object() {
+                anyhow::bail!("mod.json: expected a top-level object");
+            }
+        }
+        let scratch = rquickjs::Runtime::new().map_err(js_setup_error)?;
+        scratch.set_memory_limit(16 * 1024 * 1024);
+        scratch.set_max_stack_size(1024 * 1024);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        scratch.set_interrupt_handler(Some(Box::new(move || std::time::Instant::now() >= deadline)));
+        let entry_path = root.join(entry).canonicalize()
+            .with_context(|| format!("reading module {}", root.join(entry).display()))?;
+        scratch.set_loader(PrecheckResolver { root: root.clone() }, PrecheckLoader);
+        let context = JsContext::full(&scratch).map_err(js_setup_error)?;
+        let source = read_module_source(&entry_path)?;
+        let name = entry_path.to_string_lossy().into_owned();
+        context.with(|ctx| -> Result<()> {
+            // Declare-only uses QuickJS's own parser + PrecheckResolver/Loader:
+            // compiles entry and all reachable local ES imports without ever
+            // calling .eval(), running top-level code, or calling init().
+            Module::declare(ctx.clone(), name.as_str(), source.as_str())
+                .map(|_| ())
+                .map_err(|error| anyhow!(CodeError::capture(&ctx, error)))
+        })?;
+        Ok(())
+    }
+
     /// Loads an application's JavaScript entry without exposing engine values.
     ///
     /// Reuses evaluated code for an unchanged revision, but returns a fresh
@@ -2379,13 +2437,14 @@ impl ShellRuntime {
                         class: view_type.value, lease, _application: code_application.clone(),
                     })
                 });
+                let is_oom = result.as_ref().err().is_some_and(Self::is_out_of_memory);
                 let cacheable = !sources.transient_failure.get() && result.as_ref().err()
                     .is_none_or(|error| error.downcast_ref::<CodeError>().is_some_and(|error| error.cacheable));
                 if result.is_err() {
                     self.release_application_generation_without_context(&code_application);
                 }
                 let code = Rc::new(code_cache::CachedCode {
-                    result: result.map_err(|error| format!("{error:#}")), sources,
+                    result: result.map_err(|error| (format!("{error:#}"), is_oom)), sources,
                 });
                 if cacheable {
                     self.code_cache.borrow_mut().entry(fingerprint).or_default().push(code.clone());
@@ -2399,9 +2458,13 @@ impl ShellRuntime {
                 module_lease: Some(code.lease.clone()),
                 application: Some(application),
             }),
-            Err(message) => {
+            Err((message, is_oom)) => {
                 self.release_application_generation_without_context(&application);
-                Err(anyhow!(message.clone()))
+                Err(CodeError {
+                    message: message.clone(),
+                    cacheable: !*is_oom,
+                    out_of_memory: *is_oom,
+                }.into())
             }
         }
     }
@@ -5785,6 +5848,7 @@ fn read_module_source(path: &Path) -> Result<String> {
     };
     read().map_err(|error| CodeError {
         cacheable: !error.downcast_ref::<std::io::Error>().is_some_and(transient_source_io),
+        out_of_memory: false,
         message: format!("{error:#}"),
     }.into())
 }
@@ -10664,6 +10728,7 @@ fn upgrade(runtime: &Weak<ShellRuntime>, ctx: &Ctx<'_>) -> JsResult<Rc<ShellRunt
 struct CodeError {
     message: String,
     cacheable: bool,
+    out_of_memory: bool,
 }
 
 impl std::fmt::Display for CodeError {
@@ -10679,6 +10744,7 @@ impl CodeError {
         if !matches!(error, JsError::Exception) {
             return Self {
                 cacheable: matches!(error, JsError::Resolving { .. } | JsError::DuplicateExports | JsError::InvalidExport),
+                out_of_memory: matches!(error, JsError::Allocation),
                 message: error.to_string(),
             };
         }
@@ -10691,7 +10757,7 @@ impl CodeError {
                 && error.as_object().get::<_, String>("name").is_ok_and(|name| name == "InternalError")
         });
         let cacheable = !value.is_null() && !interrupted && !out_of_memory;
-        Self { message: describe_exception(&value), cacheable }
+        Self { message: describe_exception(&value), cacheable, out_of_memory }
     }
 }
 
@@ -10702,15 +10768,95 @@ fn describe(ctx: &Ctx<'_>, error: JsError) -> String {
     describe_exception(&ctx.catch())
 }
 
+fn clean_module_name(name: &str) -> &str {
+    name.rsplit_once("?v=").map_or(name, |(path, _)| path)
+}
+
+fn format_exception_location(exception: &Exception<'_>) -> Option<String> {
+    let obj = exception.as_object();
+    let file = obj.get::<_, String>("fileName").ok().filter(|s| !s.is_empty());
+    let line = obj.get::<_, i32>("lineNumber").ok().filter(|&n| n > 0);
+    let col = obj.get::<_, i32>("columnNumber").ok().filter(|&n| n > 0);
+    match (file, line, col) {
+        (Some(file), Some(line), Some(col)) => Some(format!("{}:{line}:{col}", clean_module_name(&file))),
+        (Some(file), Some(line), None) => Some(format!("{}:{line}", clean_module_name(&file))),
+        (Some(file), None, _) => Some(clean_module_name(&file).to_owned()),
+        _ => None,
+    }
+}
+
+struct PrecheckResolver {
+    root: std::path::PathBuf,
+}
+
+impl Resolver for PrecheckResolver {
+    fn resolve<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> JsResult<String> {
+        if !name.starts_with("./") && !name.starts_with("../") {
+            return Ok(format!("__precheck_stub__:{name}"));
+        }
+        let base_dir = Path::new(base).parent().unwrap_or(&self.root);
+        let joined = base_dir.join(name);
+        let resolved = [joined.clone(), joined.with_extension("js")]
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+            .and_then(|candidate| candidate.canonicalize().ok());
+        let Some(target) = resolved else {
+            return Err(Exception::throw_message(
+                ctx,
+                &format!("cannot resolve module `{name}` from `{base}`"),
+            ));
+        };
+        if !target.starts_with(&self.root) {
+            return Err(Exception::throw_message(
+                ctx,
+                &format!(
+                    "module `{name}` resolves outside the application directory `{}`",
+                    self.root.display()
+                ),
+            ));
+        }
+        Ok(target.to_string_lossy().into_owned())
+    }
+}
+
+struct PrecheckLoader;
+
+impl Loader for PrecheckLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> JsResult<Module<'js, Declared>> {
+        if name.starts_with("__precheck_stub__:") {
+            return Module::declare(ctx.clone(), name, "");
+        }
+        let source = read_module_source(Path::new(name))
+            .map_err(|error| Exception::throw_message(ctx, &error.to_string()))?;
+        Module::declare(ctx.clone(), name, source)
+    }
+}
+
 fn describe_exception(value: &Value<'_>) -> String {
     match value.as_exception() {
-        Some(exception) => match exception.stack() {
-            Some(stack) => format!(
-                "{}\n{stack}",
-                exception.message().unwrap_or_else(|| "error".into())
-            ),
-            None => exception.message().unwrap_or_else(|| "error".into()),
-        },
+        Some(exception) => {
+            let message = exception.message().unwrap_or_else(|| "error".into());
+            let location = format_exception_location(&exception);
+            let headline = match location {
+                Some(loc) if !message.contains(&loc) => format!("{loc}: {message}"),
+                _ => message,
+            };
+            match exception.stack() {
+                Some(stack) if !stack.trim().is_empty() => format!("{headline}\n{stack}"),
+                _ => headline,
+            }
+        }
         None => format!("{value:?}"),
     }
 }
@@ -12192,5 +12338,62 @@ mod reserved_element_method_tests {
                 "the prelude no longer defines `{name}`"
             );
         }
+    }
+
+    #[test]
+    fn precheck_app_catches_syntax_import_and_manifest_errors_without_running_code() {
+        let root = std::env::temp_dir().join(format!("herdr-shell-precheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Valid module importing both host builtins and local helpers whose top-level code
+        // would throw if evaluated: precheck must NOT eval or run init().
+        std::fs::write(root.join("helper.js"), "export const x = 1;\n").unwrap();
+        std::fs::write(
+            root.join("main.js"),
+            "import { View } from 'gpui-kit';\nimport { x } from './helper.js';\nthrow new Error('top-level must not execute during precheck');\nexport default class extends View { init() { throw new Error('init must not execute'); } render() { return x; } }\n",
+        ).unwrap();
+        super::ShellRuntime::precheck_app(&root, "main.js").expect("valid syntax must pass without eval");
+
+        // Syntax error in imported helper must fail with file:line.
+        std::fs::write(root.join("helper.js"), "export const x = (\n  1 + ;\n").unwrap();
+        let err = super::ShellRuntime::precheck_app(&root, "main.js").unwrap_err().to_string();
+        assert!(err.contains("helper.js:2"), "expected helper.js:2 in `{err}`");
+
+        // Missing relative import must fail before touching live copies.
+        std::fs::write(root.join("helper.js"), "export const x = 1;\n").unwrap();
+        std::fs::write(root.join("main.js"), "import './missing.js';\nexport default class {}\n").unwrap();
+        let err = super::ShellRuntime::precheck_app(&root, "main.js").unwrap_err().to_string();
+        assert!(err.contains("./missing.js"), "expected missing import in `{err}`");
+
+        // Template literal containing `import './missing.js'` must NOT be treated as a real import.
+        std::fs::write(
+            root.join("main.js"),
+            "const sample = `\nimport './missing.js';\n`;\nexport default class { render() { return sample; } }\n",
+        ).unwrap();
+        super::ShellRuntime::precheck_app(&root, "main.js").expect("template literal text is not an import");
+
+        // Broken mod.json must report mod.json:line:col.
+        std::fs::write(root.join("main.js"), "export default class {}\n").unwrap();
+        std::fs::write(root.join("mod.json"), "{\n  \"place\": \n}").unwrap();
+        let err = super::ShellRuntime::precheck_app(&root, "main.js").unwrap_err().to_string();
+        assert!(err.contains("mod.json:3:"), "expected mod.json:line:col in `{err}`");
+
+        // User Error("not out of memory") must NOT be misclassified as OOM; real QuickJS OOM must be true.
+        let rt = rquickjs::Runtime::new().unwrap();
+        rt.set_memory_limit(1024 * 1024);
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let user_err: anyhow::Error = ctx.with(|c| {
+            let e = c.eval::<(), _>("throw new Error('not out of memory');").unwrap_err();
+            super::CodeError::capture(&c, e).into()
+        });
+        assert!(!super::ShellRuntime::is_out_of_memory(&user_err), "user Error('not out of memory') is not OOM");
+        let real_oom: anyhow::Error = ctx.with(|c| {
+            let e = c.eval::<(), _>("new Uint8Array(4 * 1024 * 1024);").unwrap_err();
+            super::CodeError::capture(&c, e).into()
+        });
+        assert!(super::ShellRuntime::is_out_of_memory(&real_oom), "genuine QuickJS allocation failure must be OOM: {real_oom:#}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

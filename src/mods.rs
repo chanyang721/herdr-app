@@ -470,7 +470,7 @@ fn parse_link_rules(source: &std::io::Result<String>, link_manifest: bool) -> Re
     let manifest: Value = match source {
         Ok(source) => match serde_json::from_str(source) {
             Ok(manifest) => manifest,
-            Err(e) if link_manifest => return Err(format!("mod.json: {e}")),
+            Err(e) if link_manifest => return Err(format!("mod.json:{}:{}: {e}", e.line(), e.column())),
             Err(_) => return Ok(Vec::new()),
         },
         Err(e) if link_manifest && e.kind() != std::io::ErrorKind::NotFound => return Err(format!("mod.json: {e}")),
